@@ -1,0 +1,3092 @@
+//! Stage 5: shapes.
+//!
+//! The shape buttons draw a straight line, a dashed line, a dotted line, an
+//! arrow, a double arrow, a rectangle, an ellipse, or a pair of
+//! x/y axes. A shape is added to the page when you let go of the mouse/pen.
+//! After that the Select tool can move it, resize it with the square handles,
+//! rotate it with the round knob, or delete it with the Delete key.
+
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, CursorIcon, Key, MouseWheelSource, MouseWheelUnit, Panel, PointerButton, Pos2, Rect,
+};
+
+use crate::calculator::Calculator;
+use crate::canvas::Camera;
+use crate::document::{Document, History, Item};
+use crate::image_item::Image;
+use crate::ink::{InkPoint, Stroke};
+use crate::paper::{self, Paper, PaperKind};
+use crate::pdf::open_pdf_items;
+use crate::pen;
+use crate::select::{self, Handle};
+use crate::settings::{Action, Settings, shortcut_held, shortcut_pressed};
+use crate::shape::{Body, Shape, ShapeKind};
+use uuid::Uuid;
+use crate::sidebar::{SidebarAction, SidebarState};
+use crate::storage::{
+    create_folder, create_page, delete_folder, delete_page, folder_default_paper, load_page,
+    rename_page, save_page, set_folder_default_paper,
+};
+use crate::text::{PADDING, TextBox};
+
+/// Colour of the ink. A soft emerald green.
+const INK: egui::Color32 = egui::Color32::from_rgb(90, 220, 170);
+
+/// Colour of typed text.
+const TEXT_COLOR: egui::Color32 = egui::Color32::from_gray(232);
+
+/// Colour of selection boxes and the editing outline.
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(120, 190, 255);
+
+/// How many undo steps we keep. "Deep" history.
+const HISTORY_LIMIT: usize = 200;
+
+/// How far from a stroke a click still counts as hitting it, in screen points.
+const PICK_SLOP: f32 = 5.0;
+
+/// The eraser's radius, in screen points.
+const ERASE_RADIUS: f32 = 10.0;
+
+/// A selection smaller than this (in screen points, in both directions) has
+/// its handles piled on top of each other, so the whole box just moves.
+const MIN_HANDLE_BOX: f32 = 24.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Pen,
+    Select,
+    Text,
+    Eraser,
+    /// One of the nine shape tools. The kind is remembered inside the tool so
+    /// the toolbar button can stay highlighted while you draw.
+    Shape(ShapeKind),
+}
+
+/// What the current mouse/pen drag is doing.
+///
+/// We decide this once, when the drag starts, so that pressing Space halfway
+/// through a stroke does not turn the rest of the stroke into a pan.
+#[derive(Clone, Copy, PartialEq)]
+enum DragMode {
+    Idle,
+    Draw,
+    Pan,
+    Zoom,
+    Transform,
+    Erase,
+    Shape,
+    BrushSize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TransformKind {
+    Move,
+    Resize(Handle),
+    Rotate,
+}
+
+/// The item's shape when a transform drag started.
+enum StartShape {
+    Stroke(Vec<InkPoint>),
+    Text {
+        pos: Pos2,
+        width: f32,
+        font_size: f32,
+        text: String,
+    },
+    Shape(Shape),
+    Image(Image),
+}
+
+/// The shape a transform drag wants to produce.
+enum Change {
+    Stroke(Vec<InkPoint>),
+    Text {
+        pos: Pos2,
+        width: f32,
+        font_size: f32,
+    },
+    Shape(Shape),
+    Image(Image),
+}
+
+/// Everything we need while a selection is being dragged.
+///
+/// We keep the shape as it was when the drag started and rebuild it from that
+/// every frame, so the result never drifts and undo sees one clean change.
+struct TransformDrag {
+    /// Which item in `doc.items` we are changing.
+    id: uuid::Uuid,
+    kind: TransformKind,
+    /// Pointer position when the drag started, in page coordinates.
+    start_pointer: Pos2,
+    /// The item's box when the drag started, in page coordinates.
+    start_rect: Rect,
+    shape: StartShape,
+    /// True once we have made a change worth undoing.
+    recorded: bool,
+}
+
+/// A text box being typed into.
+///
+/// A brand new box is only added to the document once it has some text, so
+/// cancelling an empty one leaves no trace and no undo step.
+struct TextEditState {
+    pos: Pos2,
+    width: f32,
+    font_size: f32,
+    text: String,
+    /// The UUID of the text box being edited.
+    id: Option<uuid::Uuid>,
+    /// True if this edit session created the box.
+    created: bool,
+    /// True once an undo snapshot exists for this edit.
+    recorded: bool,
+    /// Ask for keyboard focus on the next frame.
+    request_focus: bool,
+}
+
+pub struct EmeraldNote {
+    camera: Camera,
+    paper: Paper,
+    doc: Document,
+    history: History,
+    /// The stroke currently under the pen, not yet in the document.
+    current: Option<Stroke>,
+    /// True if this stroke is being drawn with a real pen (not a mouse).
+    /// Decided when the stroke starts, so the line width does not jump.
+    using_pen: bool,
+    tool: Tool,
+    /// Whether the small brush settings panel is visible.
+    show_brush_panel: bool,
+    /// Set of selected item IDs.
+    selected: std::collections::HashSet<uuid::Uuid>,
+    transform: Option<TransformDrag>,
+    drag_mode: DragMode,
+    /// Where the eraser was last frame, in page coordinates.
+    erase_last: Option<Pos2>,
+    /// True once this eraser sweep has recorded an undo step.
+    erase_recorded: bool,
+    /// The text box being typed into, if any.
+    editing: Option<TextEditState>,
+    /// Screen rectangle of the typing area last frame. Used to tell a click
+    /// inside the editor from a click that means "I am done".
+    editor_rect: Option<Rect>,
+    /// Where a shape drag started, in page coordinates.
+    shape_start: Option<Pos2>,
+    /// The shape being dragged out right now, drawn as a live preview.
+    shape_preview: Option<Shape>,
+    /// Sidebar state: folders, pages, current page settings.
+    sidebar: SidebarState,
+    /// Current folder ID (for saving).
+    current_folder_id: Option<String>,
+    /// Current page ID (for saving).
+    current_page_id: Option<String>,
+    /// User settings (shortcuts, preferences).
+    settings: Settings,
+    /// True when brush settings changed and still need saving.
+    settings_dirty: bool,
+    /// Last time we wrote the settings file.
+    last_settings_save: std::time::Instant,
+    /// Floating calculator panel.
+    calculator: Calculator,
+    /// Context menu state for right-clicking items.
+    context_menu: Option<ContextMenuState>,
+    /// Cached textures for images: path -> handle.
+    ///
+    /// We keep the `TextureHandle` itself, not just its ID, because egui frees
+    /// the texture when the last handle is dropped.
+    image_textures: std::collections::HashMap<String, egui::TextureHandle>,
+    /// Debug: show raw pen samples as dots and print count per second.
+    debug_pen: bool,
+    /// Samples collected this second for debug printing.
+    debug_pen_count: u32,
+    /// Last time we printed the sample count.
+    debug_pen_last_print: std::time::Instant,
+    /// Frames rendered this second for FPS printing.
+    debug_frame_count: u32,
+    /// Last time we printed FPS.
+    debug_frame_last_print: std::time::Instant,
+    /// True when Shift is held during a pen stroke -> straight line mode.
+    straight_line_mode: bool,
+    /// Start position of the straight line (in page coordinates).
+    straight_line_start: Option<Pos2>,
+    /// Color picker panel state.
+    color_picker_open: bool,
+    /// Temporary hue value for color picker (0-360).
+    color_picker_hue: f32,
+    /// Temporary saturation value for color picker (0-1).
+    color_picker_saturation: f32,
+    /// Temporary brightness value for color picker (0-1).
+    color_picker_brightness: f32,
+    /// Hex input string for color picker.
+    color_picker_hex: String,
+}
+
+/// Context menu state for right-clicking anywhere on the canvas.
+#[derive(Clone)]
+struct ContextMenuState {
+    /// Screen position where the menu should appear.
+    pos: Pos2,
+    /// Index of the item that was right-clicked, if any.
+    index: Option<usize>,
+}
+
+/// What the user asked the clipboard to do this frame.
+///
+/// egui's winit integration turns Cmd+C / Cmd+V into `Event::Copy` and
+/// `Event::Paste` / `Event::PasteImage` and *swallows the key press*, so
+/// watching for `Key::C` / `Key::V` alone never works. We accept all forms.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipboardCommand {
+    Copy,
+    /// Text was on the clipboard; the caller can still try for an image.
+    PasteText(String),
+    /// An image was on the clipboard, already decoded by egui.
+    PasteImage(Arc<egui::ColorImage>),
+}
+
+/// Work out the clipboard action requested by this frame's events.
+pub fn clipboard_command(events: &[egui::Event]) -> Option<ClipboardCommand> {
+    for event in events {
+        match event {
+            egui::Event::Copy | egui::Event::Cut => return Some(ClipboardCommand::Copy),
+            egui::Event::Paste(text) => {
+                return Some(ClipboardCommand::PasteText(text.clone()));
+            }
+            egui::Event::PasteImage(image) => {
+                return Some(ClipboardCommand::PasteImage(image.clone()));
+            }
+            // Fallback for integrations that do not translate the shortcuts.
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.command => match key {
+                Key::C | Key::X => return Some(ClipboardCommand::Copy),
+                Key::V => return Some(ClipboardCommand::PasteText(String::new())),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
+impl EmeraldNote {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        // egui's own Cmd+0 / Cmd+plus shortcuts would fight with our canvas.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+
+        // Turn the Stage 1 pen bridge back on.
+        pen::install();
+
+        // Ensure the notes directory exists.
+        crate::storage::ensure_root();
+
+        // Load user settings (shortcuts, etc.).
+        let settings = Settings::load();
+
+        let mut sidebar = SidebarState::default();
+        sidebar.refresh();
+
+        // Try to load the first page of the first folder, or create a default.
+        let (current_folder_id, current_page_id, paper, camera, doc) =
+            if let Some(first_folder) = sidebar.folders.first() {
+                let folder_id = first_folder.meta.id.clone();
+                if let Some(first_page) = first_folder.pages.first() {
+                    let page_id = first_page.id.clone();
+                    if let Some(page_file) = load_page(&folder_id, &page_id) {
+                        sidebar.current_paper = page_file.paper.clone();
+                        sidebar.current_folder_id = Some(folder_id.clone());
+                        sidebar.current_page_id = Some(page_id.clone());
+                        sidebar.current_page_title = page_file.meta.title.clone();
+                        sidebar.selected_page = Some((folder_id.clone(), page_id.clone()));
+                        (
+                            Some(folder_id),
+                            Some(page_id),
+                            page_file.paper,
+                            page_file.camera,
+                            Document::from_serializable(page_file.document),
+                        )
+                    } else {
+                        // Create a new page with folder default paper.
+                        let paper = folder_default_paper(&folder_id);
+                        let camera = Camera::default();
+                        let doc = Document::default();
+                        (Some(folder_id), None, paper, camera, doc)
+                    }
+                } else {
+                    // Folder exists but no pages - create one.
+                    let paper = folder_default_paper(&folder_id);
+                    let camera = Camera::default();
+                    let doc = Document::default();
+                    (Some(folder_id), None, paper, camera, doc)
+                }
+            } else {
+                // No folders at all - create a default folder and page.
+                let paper = Paper::default();
+                let camera = Camera::default();
+                let doc = Document::default();
+                (None, None, paper, camera, doc)
+            };
+
+        Self {
+            camera,
+            paper,
+            doc,
+            history: History::new(HISTORY_LIMIT),
+            current: None,
+            using_pen: false,
+            tool: Tool::Pen,
+            show_brush_panel: true,
+            selected: std::collections::HashSet::new(),
+            transform: None,
+            drag_mode: DragMode::Idle,
+            erase_last: None,
+            erase_recorded: false,
+            editing: None,
+            editor_rect: None,
+            shape_start: None,
+            shape_preview: None,
+            sidebar,
+            current_folder_id,
+            current_page_id,
+            settings,
+            settings_dirty: false,
+            last_settings_save: std::time::Instant::now(),
+            calculator: Calculator::default(),
+            context_menu: None,
+            image_textures: std::collections::HashMap::new(),
+            debug_pen: false,
+            debug_pen_count: 0,
+            debug_pen_last_print: std::time::Instant::now(),
+            debug_frame_count: 0,
+            debug_frame_last_print: std::time::Instant::now(),
+            straight_line_mode: false,
+            straight_line_start: None,
+            color_picker_open: false,
+            color_picker_hue: 0.0,
+            color_picker_saturation: 1.0,
+            color_picker_brightness: 1.0,
+            color_picker_hex: String::new(),
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top_bar").show(ui, |ui| {
+            ui.add_space(8.0);
+            // `horizontal_wrapped` lets the bar spill onto a second line
+            // instead of hiding buttons when the window is narrow.
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Emerald Note");
+                ui.separator();
+
+                for (tool, name, hint) in [
+                    (Tool::Pen, "Pen", "Draw ink"),
+                    (Tool::Select, "Select", "Click an item to pick it"),
+                    (
+                        Tool::Text,
+                        "Text",
+                        "Click to type, or click a box to edit it",
+                    ),
+                    (Tool::Eraser, "Eraser", "Delete whole items"),
+                ] {
+                    if ui
+                        .selectable_label(self.tool == tool, name)
+                        .on_hover_text(hint)
+                        .clicked()
+                        && self.tool != tool
+                    {
+                        self.choose_tool(tool);
+                    }
+                }
+
+                ui.separator();
+                if ui
+                    .selectable_label(self.show_brush_panel, "Brush")
+                    .on_hover_text("Brush size and pressure sensitivity")
+                    .clicked()
+                {
+                    self.show_brush_panel = !self.show_brush_panel;
+                }
+
+                ui.separator();
+                // Color squares (primary in front, secondary behind)
+                let primary_color = self.settings.primary_color;
+                let secondary_color = self.settings.secondary_color;
+                let selected = self.settings.selected_color_index;
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    // Secondary color square (behind, offset)
+                    let sec_rect = ui.allocate_response(
+                        egui::vec2(24.0, 24.0),
+                        egui::Sense::click(),
+                    ).rect;
+                    ui.painter().rect_filled(
+                        sec_rect.translate(egui::vec2(4.0, 4.0)),
+                        3.0,
+                        secondary_color,
+                    );
+                    ui.painter().rect_stroke(
+                        sec_rect.translate(egui::vec2(4.0, 4.0)),
+                        3.0,
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(100)),
+                        egui::StrokeKind::Middle,
+                    );
+                    // Primary color square (in front)
+                    let pri_rect = ui.allocate_response(
+                        egui::vec2(24.0, 24.0),
+                        egui::Sense::click(),
+                    ).rect;
+                    ui.painter().rect_filled(pri_rect, 3.0, primary_color);
+                    ui.painter().rect_stroke(
+                        pri_rect,
+                        3.0,
+                        if selected == 0 {
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 200, 255))
+                        } else {
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(100))
+                        },
+                        egui::StrokeKind::Middle,
+                    );
+                    // Swap arrow
+                    let swap_rect = ui.allocate_response(
+                        egui::vec2(20.0, 24.0),
+                        egui::Sense::click(),
+                    ).rect;
+                    ui.painter().text(
+                        swap_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "⇄",
+                        egui::FontId::proportional(16.0),
+                        egui::Color32::from_gray(200),
+                    );
+                    // Handle clicks
+                    let pri_response = ui.interact(pri_rect, ui.scope_id().with("primary_color"), egui::Sense::click());
+                    let sec_response = ui.interact(sec_rect, ui.scope_id().with("secondary_color"), egui::Sense::click());
+                    let swap_response = ui.interact(swap_rect, ui.scope_id().with("swap_colors"), egui::Sense::click());
+                    if pri_response.clicked() {
+                        self.settings.selected_color_index = 0;
+                        self.open_color_picker_for_selected();
+                    }
+                    if sec_response.clicked() {
+                        self.settings.selected_color_index = 1;
+                        self.open_color_picker_for_selected();
+                    }
+                    if swap_response.clicked() {
+                        self.swap_colors();
+                    }
+                });
+                ui.separator();
+                ui.label("Shapes");
+                for kind in ShapeKind::ALL {
+                    if ui
+                        .selectable_label(self.tool == Tool::Shape(kind), kind.label())
+                        .on_hover_text(kind.hint())
+                        .clicked()
+                        && self.tool != Tool::Shape(kind)
+                    {
+                        self.choose_tool(Tool::Shape(kind));
+                    }
+                }
+
+                ui.separator();
+                ui.label("Paper");
+                egui::ComboBox::from_id_salt("paper_kind")
+                    .selected_text(self.paper.kind.label())
+                    .show_ui(ui, |ui| {
+                        for kind in PaperKind::ALL {
+                            ui.selectable_value(&mut self.paper.kind, kind, kind.label());
+                        }
+                    });
+
+                ui.separator();
+                ui.label("Line spacing");
+                ui.add(egui::Slider::new(&mut self.paper.spacing, 16.0..=64.0));
+
+                ui.separator();
+                if ui.button("-").on_hover_text("Zoom out").clicked() {
+                    self.camera.zoom_center(1.0 / 1.25);
+                }
+                ui.monospace(format!("{:>4.0}%", self.camera.zoom * 100.0));
+                if ui.button("+").on_hover_text("Zoom in").clicked() {
+                    self.camera.zoom_center(1.25);
+                }
+
+                ui.separator();
+                if ui
+                    .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+                    .on_hover_text("Cmd+Z")
+                    .clicked()
+                {
+                    self.undo();
+                }
+                if ui
+                    .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                    .on_hover_text("Cmd+Shift+Z")
+                    .clicked()
+                {
+                    self.redo();
+                }
+
+                ui.separator();
+                if ui
+                    .button("Calculator")
+                    .on_hover_text("Scientific calculator (shortcut: =)")
+                    .clicked()
+                {
+                    self.calculator.toggle();
+                }
+                if ui
+                    .button("Open PDF")
+                    .on_hover_text("Open PDF file (pages appear on page)")
+                    .clicked()
+                {
+                    if let Some(folder_id) = &self.current_folder_id {
+                        let center = self.camera.center;
+                        match open_pdf_items(folder_id, center) {
+                            Ok(items) => {
+                                self.history.record(self.doc.clone());
+                                for item in items {
+                                    self.doc.items.push(Arc::new(item));
+                                }
+                                self.sidebar.dirty = true;
+                            }
+                            Err(e) => eprintln!("Failed to open PDF: {}", e),
+                        }
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        });
+    }
+
+    /// The small floating brush panel: size and pressure sensitivity.
+    ///
+    /// There is deliberately no smoothing control. The pen samples are drawn
+    /// exactly as recorded.
+    fn brush_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_brush_panel {
+            return;
+        }
+
+        let mut open = self.show_brush_panel;
+        let mut changed = false;
+
+        egui::Window::new("Brush")
+            .id(egui::Id::unique("emerald_brush_panel"))
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(true)
+            .default_pos(ctx.content_rect().right_top() + egui::vec2(-280.0, 72.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(220.0);
+
+                ui.label("Size");
+                let size = ui.add(
+                    egui::Slider::new(&mut self.settings.brush_size, 1.0..=200.0)
+                        .suffix(" px")
+                        .logarithmic(true),
+                );
+                if (size.changed() && !size.dragged()) || size.drag_stopped() {
+                    changed = true;
+                }
+
+                ui.add_space(4.0);
+                ui.label("Pressure sensitivity");
+                let pressure = ui.add(
+                    egui::Slider::new(&mut self.settings.brush_pressure, 0.0..=1.0)
+                        .fixed_decimals(2),
+                );
+                if (pressure.changed() && !pressure.dragged()) || pressure.drag_stopped() {
+                    changed = true;
+                }
+
+                ui.add_space(6.0);
+                ui.weak("Size: [ and ]  •  Option+Cmd-drag left/right");
+                ui.weak("Low sensitivity: pressure barely changes the width.");
+                ui.weak("Smoothing is off — the pen samples are drawn as recorded.");
+            });
+
+        self.show_brush_panel = open;
+        if changed {
+            self.settings_dirty = true;
+        }
+    }
+
+    /// Color picker panel (Photoshop-style).
+    fn color_picker_panel(&mut self, ctx: &egui::Context) {
+        if !self.color_picker_open {
+            return;
+        }
+
+        let mut changed = false;
+
+        let mut changed = false;
+
+        egui::Window::new("Color Picker")
+            .id(egui::Id::unique("emerald_color_picker"))
+            .resizable(false)
+            .collapsible(false)
+            .default_pos(ctx.content_rect().left_top() + egui::vec2(24.0, 72.0))
+            .show(ctx, |ui| {
+                // Close button sets open = false
+                ui.set_min_width(300.0);
+
+                let color = self.settings.current_color();
+                let (h, s, v) = Self::rgb_to_hsv(
+                    color.r() as f32 / 255.0,
+                    color.g() as f32 / 255.0,
+                    color.b() as f32 / 255.0,
+                );
+
+                // Sync hue/saturation/brightness from settings if they changed externally.
+                if (self.color_picker_hue / 360.0 - h).abs() > 0.01 {
+                    self.color_picker_hue = h * 360.0;
+                }
+                if (self.color_picker_saturation - s).abs() > 0.01 {
+                    self.color_picker_saturation = s;
+                }
+                if (self.color_picker_brightness - v).abs() > 0.01 {
+                    self.color_picker_brightness = v;
+                }
+
+                // Current vs new color preview
+                let new_color = Self::hsv_to_rgb(
+                    self.color_picker_hue / 360.0,
+                    self.color_picker_saturation,
+                    self.color_picker_brightness,
+                );
+                let new_color32 = egui::Color32::from_rgb(
+                    (new_color.0 * 255.0) as u8,
+                    (new_color.1 * 255.0) as u8,
+                    (new_color.2 * 255.0) as u8,
+                );
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Current");
+                        let rect = ui.allocate_response(
+                            egui::vec2(60.0, 60.0),
+                            egui::Sense::hover(),
+                        ).rect;
+                        ui.painter().rect_filled(rect, 3.0, color);
+                        ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, egui::Color32::from_gray(100)), egui::StrokeKind::Middle);
+                    });
+                    ui.vertical(|ui| {
+                        ui.label("New");
+                        let rect = ui.allocate_response(
+                            egui::vec2(60.0, 60.0),
+                            egui::Sense::hover(),
+                        ).rect;
+                        ui.painter().rect_filled(rect, 3.0, new_color32);
+                        ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, egui::Color32::from_gray(100)), egui::StrokeKind::Middle);
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Saturation-Brightness square
+                ui.label("Saturation / Brightness");
+                let sb_rect = ui.allocate_response(
+                    egui::vec2(200.0, 200.0),
+                    egui::Sense::click_and_drag(),
+                ).rect;
+
+                // Draw the saturation-brightness gradient using a mesh (much faster).
+                let hue = self.color_picker_hue / 360.0;
+                let mut sb_mesh = egui::epaint::Mesh::default();
+                for x in 0..200 {
+                    for y in 0..200 {
+                        let sat = x as f32 / 200.0;
+                        let bright = 1.0 - y as f32 / 200.0;
+                        let (r, g, b) = Self::hsv_to_rgb(hue, sat, bright);
+                        let c = egui::Color32::from_rgb(
+                            (r * 255.0) as u8,
+                            (g * 255.0) as u8,
+                            (b * 255.0) as u8,
+                        );
+                        let pos = sb_rect.min + egui::vec2(x as f32, y as f32);
+                        sb_mesh.vertices.push(egui::epaint::Vertex {
+                            pos,
+                            uv: egui::epaint::WHITE_UV,
+                            color: c,
+                        });
+                    }
+                }
+                // Add indices for a grid of quads
+                for x in 0..199 {
+                    for y in 0..199 {
+                        let a = (x * 200 + y) as u32;
+                        let b = a + 1;
+                        let c = a + 200;
+                        let d = b + 200;
+                        sb_mesh.indices.extend_from_slice(&[a, b, c, b, d, c]);
+                    }
+                }
+                // Allocate response for SB square interaction FIRST
+                let sb_response = ui.allocate_response(egui::vec2(200.0, 200.0), egui::Sense::click_and_drag());
+                let sb_rect = sb_response.rect;
+
+                ui.painter().add(egui::Shape::mesh(sb_mesh));
+
+                // Draw marker at current saturation/brightness
+                let marker_x = self.color_picker_saturation * 200.0;
+                let marker_y = (1.0 - self.color_picker_brightness) * 200.0;
+                let marker_pos = sb_rect.min + egui::vec2(marker_x, marker_y);
+                ui.painter().circle_stroke(
+                    marker_pos,
+                    8.0,
+                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                );
+                ui.painter().circle_stroke(
+                    marker_pos,
+                    6.0,
+                    egui::Stroke::new(1.0, egui::Color32::BLACK),
+                );
+
+                // Handle click/drag on SB square
+                if sb_response.dragged() || sb_response.clicked() {
+                    if let Some(pos) = sb_response.interact_pointer_pos() {
+                        let local = pos - sb_rect.min;
+                        self.color_picker_saturation = (local.x / 200.0).clamp(0.0, 1.0);
+                        self.color_picker_brightness = (1.0 - local.y / 200.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+                }
+
+                ui.add_space(8.0);
+
+                // Hue slider - allocate response FIRST
+                let hue_response = ui.allocate_response(egui::vec2(200.0, 20.0), egui::Sense::click_and_drag());
+                let hue_rect = hue_response.rect;
+
+                // Hue label
+                ui.label("Hue");
+
+                // Draw hue gradient using a mesh (faster).
+                let mut hue_mesh = egui::epaint::Mesh::default();
+                for x in 0..200 {
+                    let h = x as f32 / 200.0;
+                    let (r, g, b) = Self::hsv_to_rgb(h, 1.0, 1.0);
+                    let c = egui::Color32::from_rgb(
+                        (r * 255.0) as u8,
+                        (g * 255.0) as u8,
+                        (b * 255.0) as u8,
+                    );
+                    let y0 = hue_rect.min.y;
+                    let y1 = hue_rect.max.y;
+                    let x0 = hue_rect.min.x + x as f32;
+                    let x1 = x0 + 1.0;
+                    hue_mesh.vertices.push(egui::epaint::Vertex { pos: egui::Pos2::new(x0, y0), uv: egui::epaint::WHITE_UV, color: c });
+                    hue_mesh.vertices.push(egui::epaint::Vertex { pos: egui::Pos2::new(x0, y1), uv: egui::epaint::WHITE_UV, color: c });
+                    hue_mesh.vertices.push(egui::epaint::Vertex { pos: egui::Pos2::new(x1, y1), uv: egui::epaint::WHITE_UV, color: c });
+                    hue_mesh.vertices.push(egui::epaint::Vertex { pos: egui::Pos2::new(x1, y0), uv: egui::epaint::WHITE_UV, color: c });
+                }
+                // Add indices for quads
+                for x in 0..199 {
+                    let base = (x * 4) as u32;
+                    hue_mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                }
+                ui.painter().add(egui::Shape::mesh(hue_mesh));
+
+                // Hue marker
+                let hue_marker_x = (self.color_picker_hue / 360.0) * 200.0;
+                ui.painter().rect_stroke(
+                    egui::Rect::from_min_size(
+                        hue_rect.min + egui::vec2(hue_marker_x - 1.0, -2.0),
+                        egui::vec2(2.0, 24.0),
+                    ),
+                    0.0,
+                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                    egui::StrokeKind::Middle,
+                );
+
+                // Hue slider interaction
+                if hue_response.dragged() || hue_response.clicked() {
+                    if let Some(pos) = hue_response.interact_pointer_pos() {
+                        self.color_picker_hue = ((pos.x - hue_rect.min.x) / 200.0).clamp(0.0, 1.0) * 360.0;
+                        changed = true;
+                    }
+                }
+
+                ui.add_space(8.0);
+
+                // Hex input
+                ui.horizontal(|ui| {
+                    ui.label("Hex:");
+                    let hex_response = ui.add(
+                        egui::TextEdit::singleline(&mut self.color_picker_hex)
+                            .desired_width(100.0)
+                            .font(egui::FontId::monospace(14.0)),
+                    );
+                    if hex_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some(c) = Self::hex_to_color(&self.color_picker_hex) {
+                            let (h, s, v) = Self::rgb_to_hsv(c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0);
+                            self.color_picker_hue = h * 360.0;
+                            self.color_picker_saturation = s;
+                            self.color_picker_brightness = v;
+                            changed = true;
+                        }
+                    }
+                    if ui.button("OK").clicked() {
+                        self.apply_color_picker_color(new_color32);
+                        self.color_picker_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.color_picker_open = false;
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Swatches
+                ui.label("Swatches");
+                self.draw_swatches(ui, &mut changed);
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Recent colors
+                if !self.settings.recent_colors.is_empty() {
+                    ui.label("Recent");
+                    self.draw_recent_colors(ui, &mut changed);
+                }
+            });
+
+        if changed {
+            self.settings_dirty = true;
+        }
+    }
+
+    /// Draw the swatches grid.
+    fn draw_swatches(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
+        // Default swatches - a spread of colors
+        let default_swatches = [
+            // Brights
+            egui::Color32::from_rgb(255, 0, 0),    // Red
+            egui::Color32::from_rgb(255, 128, 0),  // Orange
+            egui::Color32::from_rgb(255, 255, 0),  // Yellow
+            egui::Color32::from_rgb(0, 255, 0),    // Green
+            egui::Color32::from_rgb(0, 255, 255),  // Cyan
+            egui::Color32::from_rgb(0, 0, 255),    // Blue
+            egui::Color32::from_rgb(255, 0, 255),  // Magenta
+            egui::Color32::from_rgb(255, 128, 255),// Pink
+            // Darks
+            egui::Color32::from_rgb(128, 0, 0),    // Dark red
+            egui::Color32::from_rgb(128, 64, 0),   // Dark orange
+            egui::Color32::from_rgb(128, 128, 0),  // Olive
+            egui::Color32::from_rgb(0, 128, 0),    // Dark green
+            egui::Color32::from_rgb(0, 128, 128),  // Teal
+            egui::Color32::from_rgb(0, 0, 128),    // Navy
+            egui::Color32::from_rgb(128, 0, 128),  // Purple
+            egui::Color32::from_rgb(128, 64, 128), // Dark pink
+            // Lights
+            egui::Color32::from_rgb(255, 200, 200),// Light red
+            egui::Color32::from_rgb(255, 230, 200),// Light orange
+            egui::Color32::from_rgb(255, 255, 200),// Light yellow
+            egui::Color32::from_rgb(200, 255, 200),// Light green
+            egui::Color32::from_rgb(200, 255, 255),// Light cyan
+            egui::Color32::from_rgb(200, 200, 255),// Light blue
+            egui::Color32::from_rgb(255, 200, 255),// Light magenta
+            egui::Color32::from_rgb(255, 230, 240),// Light pink
+            // Greys
+            egui::Color32::from_gray(255), // White
+            egui::Color32::from_gray(220),
+            egui::Color32::from_gray(180),
+            egui::Color32::from_gray(140),
+            egui::Color32::from_gray(100),
+            egui::Color32::from_gray(60),
+            egui::Color32::from_gray(20),
+            egui::Color32::from_gray(0),   // Black
+        ];
+
+        // Clone custom swatches to avoid borrow issues
+        let custom_swatches = self.settings.custom_swatches.clone();
+        let all_swatches: Vec<egui::Color32> = custom_swatches
+            .iter()
+            .chain(default_swatches.iter())
+            .copied()
+            .collect();
+
+        let mut to_remove = None;
+        egui::Grid::new("swatches_grid")
+            .num_columns(12)
+            .spacing([4.0, 4.0])
+            .show(ui, |ui| {
+                for (i, color) in all_swatches.iter().enumerate() {
+                    let rect = ui.allocate_response(
+                        egui::vec2(24.0, 24.0),
+                        egui::Sense::click(),
+                    ).rect;
+                    ui.painter().rect_filled(rect, 3.0, *color);
+                    ui.painter().rect_stroke(
+                        rect,
+                        3.0,
+                        if self.settings.current_color() == *color {
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 200, 255))
+                        } else {
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(100))
+                        },
+                        egui::StrokeKind::Middle,
+                    );
+                    let response = ui.interact(rect, ui.scope_id().with(format!("swatch_{}", i)), egui::Sense::click());
+                    if response.clicked() {
+                        self.settings.set_current_color(*color);
+                        self.settings.add_recent_color(*color);
+                        *changed = true;
+                    }
+                    if response.secondary_clicked() && i < self.settings.custom_swatches.len() {
+                        to_remove = Some(i);
+                    }
+                    if (i + 1) % 12 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        if let Some(idx) = to_remove {
+            self.settings.remove_custom_swatch(idx);
+            *changed = true;
+        }
+
+        // Add current color button
+        ui.add_space(4.0);
+        if ui.button("+ Add current color to swatches").clicked() {
+            self.settings.add_custom_swatch(self.settings.current_color());
+            *changed = true;
+        }
+    }
+
+    /// Draw recent colors.
+    fn draw_recent_colors(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
+        if self.settings.recent_colors.is_empty() {
+            return;
+        }
+        // Clone the colors to avoid borrow issues
+        let recent_colors = self.settings.recent_colors.clone();
+        egui::Grid::new("recent_colors_grid")
+            .num_columns(10)
+            .spacing([4.0, 4.0])
+            .show(ui, |ui| {
+                for (i, color) in recent_colors.iter().enumerate() {
+                    let rect = ui.allocate_response(
+                        egui::vec2(24.0, 24.0),
+                        egui::Sense::click(),
+                    ).rect;
+                    ui.painter().rect_filled(rect, 3.0, *color);
+                    ui.painter().rect_stroke(
+                        rect,
+                        3.0,
+                        if self.settings.current_color() == *color {
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 200, 255))
+                        } else {
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(100))
+                        },
+                        egui::StrokeKind::Middle,
+                    );
+                    let response = ui.interact(rect, ui.scope_id().with(format!("recent_{}", i)), egui::Sense::click());
+                    if response.clicked() {
+                        self.settings.set_current_color(*color);
+                        *changed = true;
+                    }
+                    if (i + 1) % 10 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
+    /// Apply the color picker color to the selected slot (primary or secondary).
+    fn apply_color_picker_color(&mut self, color: egui::Color32) {
+        self.settings.set_current_color(color);
+        self.settings.add_recent_color(color);
+        self.color_picker_open = false;
+    }
+
+    /// Make the brush one step larger or smaller with [ and ].
+    fn nudge_brush_size(&mut self, direction: f32) {
+        let size = self.settings.brush_size.clamp(1.0, 200.0);
+        let step = (size * 0.15).max(1.0);
+        self.settings.brush_size = (size + direction * step).clamp(1.0, 200.0);
+        self.settings_dirty = true;
+    }
+
+    /// Change the brush size continuously while Option+Cmd is dragged.
+    fn scale_brush_size(&mut self, factor: f32) {
+        self.settings.brush_size = (self.settings.brush_size * factor).clamp(1.0, 200.0);
+        self.settings_dirty = true;
+    }
+
+    /// Switch tools and drop anything that only belonged to the old tool.
+    fn choose_tool(&mut self, tool: Tool) {
+        // Leaving the tool also ends any typing session.
+        self.finish_text_edit();
+        self.tool = tool;
+        // A selection only makes sense for the Select tool.
+        self.selected.clear();
+        self.transform = None;
+        self.shape_start = None;
+        self.shape_preview = None;
+    }
+
+    fn open_color_picker_for_selected(&mut self) {
+        let color = self.settings.current_color();
+        let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
+        self.color_picker_hue = h * 360.0;
+        self.color_picker_saturation = s;
+        self.color_picker_brightness = v;
+        self.color_picker_hex = Self::color_to_hex(color);
+        self.color_picker_open = true;
+    }
+
+    fn swap_colors(&mut self) {
+        std::mem::swap(&mut self.settings.primary_color, &mut self.settings.secondary_color);
+        self.settings_dirty = true;
+    }
+
+    /// Convert RGB (0-1) to HSV.
+    fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        let h = if delta == 0.0 {
+            0.0
+        } else if max == r {
+            60.0 * (((g - b) / delta).rem_euclid(6.0))
+        } else if max == g {
+            60.0 * (((b - r) / delta) + 2.0)
+        } else {
+            60.0 * (((r - g) / delta) + 4.0)
+        };
+        // Ensure hue is positive
+        let h = if h < 0.0 { h + 360.0 } else { h };
+        let s = if max == 0.0 { 0.0 } else { delta / max };
+        let v = max;
+        (h / 360.0, s, v)
+    }
+
+    /// Convert HSV to RGB (0-1).
+    fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+        let h = h * 360.0;
+        let c = v * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = v - c;
+        let (r, g, b) = if h < 60.0 {
+            (c, x, 0.0)
+        } else if h < 120.0 {
+            (x, c, 0.0)
+        } else if h < 180.0 {
+            (0.0, c, x)
+        } else if h < 240.0 {
+            (0.0, x, c)
+        } else if h < 300.0 {
+            (x, 0.0, c)
+        } else {
+            (c, 0.0, x)
+        };
+        (r + m, g + m, b + m)
+    }
+
+    /// Convert Color32 to hex string like "#RRGGBB".
+    fn color_to_hex(color: egui::Color32) -> String {
+        format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+    }
+
+    /// Parse hex string like "#RRGGBB" or "#RRGGBBAA" to Color32.
+    fn hex_to_color(hex: &str) -> Option<egui::Color32> {
+        let hex = hex.trim_start_matches('#');
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(egui::Color32::from_rgb(r, g, b))
+        } else if hex.len() == 8 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a))
+        } else {
+            None
+        }
+    }
+
+    fn undo(&mut self) {
+        // A half-finished gesture is thrown away, not undone.
+        self.cancel_drag();
+        if let Some(previous) = self.history.undo(self.doc.clone()) {
+            self.doc = previous;
+            // The old index may point at a different item now.
+            self.selected.clear();
+        }
+    }
+
+    fn redo(&mut self) {
+        self.cancel_drag();
+        if let Some(next) = self.history.redo(self.doc.clone()) {
+            self.doc = next;
+            self.selected.clear();
+        }
+    }
+
+    fn cancel_drag(&mut self) {
+        self.current = None;
+        self.transform = None;
+        self.erase_last = None;
+        self.shape_start = None;
+        self.shape_preview = None;
+        self.drag_mode = DragMode::Idle;
+    }
+
+    fn handle_input(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        viewport: egui::Rect,
+        pen: &pen::PenState,
+    ) {
+        // While a text box is open, the text editor owns the keyboard and the
+        // pointer. `ui()` closes it on Escape or a click outside.
+        if self.editing.is_some() {
+            return;
+        }
+
+        let input = ui.input(|i| i.clone());
+
+        // Brush size with [ and ]. These work whenever the canvas owns the
+        // keyboard, so they do not depend on the brush panel being open.
+        if shortcut_pressed(&input, &self.settings, Action::BrushSmaller) {
+            self.nudge_brush_size(-1.0);
+        }
+        if shortcut_pressed(&input, &self.settings, Action::BrushBigger) {
+            self.nudge_brush_size(1.0);
+        }
+
+        // Shortcuts from settings.
+        if shortcut_pressed(&input, &self.settings, Action::Undo) {
+            self.undo();
+        }
+        if shortcut_pressed(&input, &self.settings, Action::Redo) {
+            self.redo();
+        }
+        if shortcut_pressed(&input, &self.settings, Action::ResetZoom) {
+            self.camera.reset_zoom();
+        }
+        if shortcut_pressed(&input, &self.settings, Action::Calculator) {
+            // Open calculator at current pointer position.
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.calculator.open_at(pos);
+            } else {
+                self.calculator.toggle();
+            }
+        }
+
+        // F1 toggles pen debug visualization.
+        if input.key_pressed(Key::F1) {
+            self.debug_pen = !self.debug_pen;
+            if self.debug_pen {
+                crate::pen::debug_enable();
+                println!("Pen debug ON - drawing a plus sign will show raw samples");
+            } else {
+                crate::pen::debug_disable();
+                println!("Pen debug OFF");
+            }
+        }
+
+        // Bare 'C' key opens calculator at cursor (quick access).
+        // Only when not typing and no modifiers (Cmd+C is copy).
+        if input.key_pressed(Key::C) && !input.modifiers.command && !input.modifiers.ctrl {
+            if self.editing.is_none() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    self.calculator.open_at(pos);
+                } else {
+                    self.calculator.toggle();
+                }
+            }
+        }
+
+        // Bare 'X' key swaps primary and secondary colors.
+        // Only when not typing and no modifiers (Cmd+X is cut).
+        if input.key_pressed(Key::X) && !input.modifiers.command && !input.modifiers.ctrl {
+            if self.editing.is_none() {
+                self.swap_colors();
+            }
+        }
+
+        // Delete the selected item, or let go of it.
+        if self.tool == Tool::Select {
+            if shortcut_pressed(&input, &self.settings, Action::Delete) {
+                self.delete_selected();
+            }
+            if shortcut_pressed(&input, &self.settings, Action::ToolSelect) {
+                self.selected.clear();
+            }
+        }
+
+        // 1. Handle native clipboard events from egui (Cmd+C/V/X from the OS/winit layer).
+        // These are the primary path on macOS where egui translates shortcuts.
+        if let Some(cmd) = clipboard_command(&input.events) {
+            match cmd {
+                ClipboardCommand::Copy => {
+                    if let Some(id) = self.selected.iter().next() {
+                        if let Some(arc_item) = self.doc.items.iter().find(|item| item.id() == *id) {
+                            if let Item::Image(img) = arc_item.as_ref() {
+                                self.copy_image_to_clipboard(img);
+                            }
+                        }
+                    }
+                }
+                ClipboardCommand::PasteText(_) => {
+                    // Text paste not used for images; fallback below will try arboard.
+                }
+                ClipboardCommand::PasteImage(image) => {
+                    let world = response.interact_pointer_pos().unwrap_or(viewport.center());
+                    let world = self.camera.screen_to_world(world, viewport);
+                    self.paste_egui_image(image, world);
+                }
+            }
+        }
+
+        // 2. Fallback for cases where egui didn't translate the shortcut (e.g. focus issues).
+        // Only react to *pressed* Cmd+C/V/X to avoid double-handling.
+        for event in &input.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                if modifiers.command && !modifiers.shift && !modifiers.alt {
+                    match key {
+                        Key::C => {
+                            if let Some(id) = self.selected.iter().next() {
+                                if let Some(arc_item) = self.doc.items.iter().find(|item| item.id() == *id) {
+                                    if let Item::Image(img) = arc_item.as_ref() {
+                                        self.copy_image_to_clipboard(img);
+                                    }
+                                }
+                            }
+                        }
+                        Key::V => {
+                            if let Some(mut clipboard) = arboard::Clipboard::new().ok() {
+                                if let Ok(clip_img) = clipboard.get_image() {
+                                    let world = response
+                                        .interact_pointer_pos()
+                                        .unwrap_or(viewport.center());
+                                    let world = self.camera.screen_to_world(world, viewport);
+                                    self.paste_image(clip_img, world);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Hold shortcuts for pan/zoom.
+        let space_held = shortcut_held(&input, &self.settings, Action::Pan);
+        let z_held = shortcut_held(&input, &self.settings, Action::Zoom);
+
+        // Scroll and pinch only count while the pointer is over the canvas.
+        if response.hovered() || response.dragged() {
+            let mut pan_by = egui::Vec2::ZERO;
+            let mut zoom_by = 1.0;
+            let pointer = ui.input(|i| i.pointer.hover_pos());
+
+            ui.input(|i| {
+                for event in &i.events {
+                    match event {
+                        egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            source,
+                            ..
+                        } => {
+                            // A physical wheel zooms; a trackpad pans.
+                            let is_wheel =
+                                *source == MouseWheelSource::Wheel || *unit == MouseWheelUnit::Line;
+                            if is_wheel {
+                                zoom_by *= (delta.y * 0.12).exp();
+                            } else {
+                                pan_by += *delta;
+                            }
+                        }
+                        egui::Event::Zoom(factor) => zoom_by *= factor,
+                        _ => {}
+                    }
+                }
+            });
+
+            if pan_by != egui::Vec2::ZERO {
+                self.camera.pan(pan_by);
+            }
+            if (zoom_by - 1.0).abs() > 1e-4 {
+                let anchor = pointer.unwrap_or(viewport.center());
+                self.camera.zoom_at(anchor, zoom_by, viewport);
+            }
+        }
+
+        // Tool shortcuts (only when not dragging, not typing).
+        if !response.dragged() && self.editing.is_none() {
+            for action in Action::ALL {
+                if let Some(tool) = action.tool() {
+                    if shortcut_pressed(&input, &self.settings, action) && self.tool != tool {
+                        self.choose_tool(tool);
+                        break; // Only one tool per frame.
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------
+        // PEN STROKE HANDLING — driven by raw pen pressure, not egui drag.
+        // -------------------------------------------------------------
+        //
+        // A stroke STARTS when pen pressure goes 0 -> >0 over the canvas.
+        // A stroke ENDS when pressure goes >0 -> 0, pen leaves window,
+        // window loses focus, or no pen sample for 200 ms.
+        //
+        // We take ALL pending samples from the pen reader each frame.
+        // No egui drag state is used for pen strokes.
+
+        // Track time since last pen sample for safety timeout.
+        let now = std::time::Instant::now();
+        let samples = crate::pen::take_stroke_samples();
+
+        // Check if we have a pen stroke in progress.
+        let stroke_open = crate::pen::is_stroke_open();
+        let pen_recent = pen.last_tablet.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0);
+
+        if self.tool == Tool::Pen && stroke_open {
+            // Start stroke if not already started.
+            // Start stroke if not already started.
+            if self.current.is_none() {
+                // Only start if pointer is over the canvas (not toolbar/sidebar).
+                if let Some(pos) = response.interact_pointer_pos() {
+                    // Check that the press is inside the viewport (canvas area).
+                    if viewport.contains(pos) {
+                        self.current = Some(Stroke {
+                            points: Vec::new(),
+                            color: self.settings.primary_color,
+                            id: Uuid::new_v4(),
+                        });
+                        self.using_pen = true;
+
+                        // Check if Shift is held -> straight line mode.
+                        if input.modifiers.shift {
+                            self.straight_line_mode = true;
+                            self.straight_line_start = Some(self.camera.screen_to_world(pos, viewport));
+                            // Clear any existing points and add the start point.
+                            if let Some(stroke) = &mut self.current {
+                                stroke.points.clear();
+                                stroke.color = self.settings.primary_color;
+                                let world = self.straight_line_start.unwrap();
+                                let pressure = pen.pressure.clamp(0.0, 1.0);
+                                let tilt_len = (pen.tilt_x * pen.tilt_x + pen.tilt_y * pen.tilt_y).sqrt().min(1.0);
+                                let tilt_angle = tilt_len.asin().to_degrees();
+                                let tilt = ((tilt_angle - 35.0) / 45.0).clamp(0.0, 1.0);
+                                let half_width = self.settings.brush_half_width(pressure, tilt);
+                                stroke.points.push(InkPoint { pos: world, half_width });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Add pending pen samples to the stroke.
+            if let Some(stroke) = &mut self.current {
+                if self.straight_line_mode {
+                    // Straight line mode: replace all points with start + current end.
+                    if let Some(start) = self.straight_line_start {
+                        if let Some(sample) = samples.last() {
+                            let world = self.camera.screen_to_world(sample.pos, viewport);
+                            let pressure = sample.pressure.clamp(0.0, 1.0);
+                            let tilt_len = (sample.tilt_x * sample.tilt_x + sample.tilt_y * sample.tilt_y).sqrt().min(1.0);
+                            let tilt_angle = tilt_len.asin().to_degrees();
+                            let tilt = ((tilt_angle - 35.0) / 45.0).clamp(0.0, 1.0);
+                            let half_width = self.settings.brush_half_width(pressure, tilt);
+                            stroke.points.clear();
+                            stroke.points.push(InkPoint { pos: start, half_width });
+                            stroke.points.push(InkPoint { pos: world, half_width });
+                        }
+                    }
+                } else {
+                    // Normal freehand stroke.
+                    for sample in &samples {
+                        let world = self.camera.screen_to_world(sample.pos, viewport);
+                        let pressure = sample.pressure.clamp(0.0, 1.0);
+                        let tilt_len = (sample.tilt_x * sample.tilt_x + sample.tilt_y * sample.tilt_y).sqrt().min(1.0);
+                        let tilt_angle = tilt_len.asin().to_degrees();
+                        let tilt = ((tilt_angle - 35.0) / 45.0).clamp(0.0, 1.0);
+                        let half_width = self.settings.brush_half_width(pressure, tilt);
+                        stroke.points.push(InkPoint { pos: world, half_width });
+                    }
+                }
+            }
+        }
+
+        // End stroke if pen pressure went to 0, or safety timeout.
+        if self.current.is_some() {
+            let ended = !stroke_open
+                || !pen_recent
+                || now.duration_since(pen.last_tablet.unwrap_or(now)).as_secs_f32() > 0.2;
+
+            if ended {
+                // If straight line mode, keep as a Stroke with just two points (start + end).
+                if self.straight_line_mode {
+                    if let Some(stroke) = self.current.take() {
+                        if stroke.points.len() >= 2 {
+                            // Keep only the first and last point for a clean straight line.
+                            let start = stroke.points[0];
+                            let end = stroke.points[stroke.points.len() - 1];
+                            let straight_stroke = Stroke {
+                                points: vec![start, end],
+                                color: stroke.color,
+                                id: Uuid::new_v4(),
+                            };
+                            self.history.record(self.doc.clone());
+                            self.doc.items.push(Arc::new(Item::Stroke(straight_stroke)));
+                        }
+                    }
+                    self.straight_line_mode = false;
+                    self.straight_line_start = None;
+                } else {
+                    self.finish_stroke();
+                }
+            }
+        }
+
+        // -------------------------------------------------------------
+        // EGUI DRAG HANDLING — for non-pen tools only.
+        // -------------------------------------------------------------
+
+        // Decide what this drag means, then keep doing that until release.
+        if response.drag_started() {
+            if self.tool == Tool::Pen && input.modifiers.alt && input.modifiers.command {
+                // Photoshop-style: Option+Cmd+drag left/right changes the size
+                // instead of drawing a stroke.
+                self.drag_mode = DragMode::BrushSize;
+            } else if space_held {
+                self.drag_mode = DragMode::Pan;
+            } else if z_held {
+                self.drag_mode = DragMode::Zoom;
+            } else {
+                match self.tool {
+                    Tool::Pen => {
+                        // Pen strokes are handled above via pressure.
+                        // This block only runs if pressure didn't start a stroke.
+                        self.drag_mode = DragMode::Idle;
+                    }
+                    Tool::Select => {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            self.start_select_drag(ui.ctx(), pos, viewport);
+                        }
+                    }
+                    Tool::Text => {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            self.text_tool_click(ui.ctx(), pos, viewport);
+                        }
+                    }
+                    Tool::Eraser => {
+                        self.drag_mode = DragMode::Erase;
+                        self.erase_recorded = false;
+                        self.erase_last = None;
+                        self.selected.clear();
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            self.erase_to(ui.ctx(), pos, viewport);
+                        }
+                    }
+                    Tool::Shape(kind) => {
+                        self.drag_mode = DragMode::Shape;
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            let world = self.camera.screen_to_world(pos, viewport);
+                            self.shape_start = Some(world);
+                            self.shape_preview = Some(Shape {
+                                kind,
+                                body: Body::Points(vec![world, world]),
+                                color: self.settings.primary_color,
+                                line_width: self.settings.shape_line_width(),
+                                id: Uuid::new_v4(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if response.dragged() {
+            // Pen drag is handled above via pressure samples.
+            if self.tool != Tool::Pen || self.current.is_none() {
+                match self.drag_mode {
+                    DragMode::Pan => self.camera.pan(response.drag_delta()),
+                    DragMode::Zoom => {
+                        let factor = (response.drag_delta().x * 0.005).exp();
+                        self.camera.zoom_at(viewport.center(), factor, viewport);
+                    }
+                    DragMode::Transform => {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            let world = self.camera.screen_to_world(pos, viewport);
+                            self.drag_transform(ui.ctx(), world);
+                        }
+                    }
+                    DragMode::Erase => {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            self.erase_to(ui.ctx(), pos, viewport);
+                        }
+                    }
+                    DragMode::Shape => {
+                        if let (Some(start), Some(pos), Tool::Shape(kind)) =
+                            (self.shape_start, response.interact_pointer_pos(), self.tool)
+                        {
+                            let world = self.camera.screen_to_world(pos, viewport);
+                            self.shape_preview = Some(Shape::from_drag(kind, start, world, self.settings.primary_color, self.settings.shape_line_width()));
+                        }
+                    }
+                    DragMode::BrushSize => {
+                        let dx = response.drag_delta().x;
+                        if dx.abs() > 0.0 {
+                            self.scale_brush_size((dx * 0.01).exp());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if response.drag_stopped() {
+            match self.drag_mode {
+                DragMode::Draw => {
+                    // Pen strokes already finished above.
+                    if self.tool != Tool::Pen {
+                        self.finish_stroke();
+                    }
+                }
+                DragMode::Transform => self.transform = None,
+                DragMode::Erase => self.erase_last = None,
+                DragMode::Shape => self.finish_shape(),
+                DragMode::BrushSize => {
+                    self.settings_dirty = true;
+                }
+                _ => {}
+            }
+            self.drag_mode = DragMode::Idle;
+        }
+
+        // Click to select/deselect with the Select tool (a pure click, not a drag).
+        // Also closes an open context menu.
+        if self.tool == Tool::Select && response.clicked() {
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+            } else if let Some(pos) = response.interact_pointer_pos() {
+                let world = self.camera.screen_to_world(pos, viewport);
+                if let Some(id) = self.pick(ui.ctx(), world) {
+                    self.selected.insert(id);
+                }
+            }
+        }
+
+
+
+        // Double-clicking text with the Select tool opens it for typing.
+        let double_click = ui.input(|i| i.pointer.button_double_clicked(PointerButton::Primary));
+        if self.tool == Tool::Select && double_click && response.hovered() {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let world = self.camera.screen_to_world(pos, viewport);
+                if let Some(id) = self.pick(ui.ctx(), world) {
+                    if let Some(item) = self.doc.items.iter().find(|item| item.id() == id) {
+                        if matches!(&**item, Item::Text(_)) {
+                            self.start_text_edit(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cursor feedback.
+        let brush_resizing = self.drag_mode == DragMode::BrushSize
+            || (self.tool == Tool::Pen && input.modifiers.alt && input.modifiers.command);
+        let cursor = if brush_resizing {
+            CursorIcon::ResizeHorizontal
+        } else if space_held {
+            if response.dragged() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            }
+        } else if z_held {
+            CursorIcon::ZoomIn
+        } else if let Some(drag) = &self.transform {
+            match drag.kind {
+                TransformKind::Move => CursorIcon::Move,
+                TransformKind::Resize(handle) => handle.cursor(),
+                TransformKind::Rotate => CursorIcon::Grabbing,
+            }
+        } else if self.tool == Tool::Select && (response.hovered() || response.dragged()) {
+            ui.input(|i| i.pointer.hover_pos())
+                .map(|pos| self.hover_cursor(ui.ctx(), pos, viewport))
+                .unwrap_or_default()
+        } else if self.tool == Tool::Text && response.hovered() {
+            CursorIcon::Text
+        } else if self.tool == Tool::Eraser && (response.hovered() || response.dragged()) {
+            CursorIcon::Crosshair
+        } else if matches!(self.tool, Tool::Shape(_)) && response.hovered() {
+            CursorIcon::Crosshair
+        } else {
+            CursorIcon::Default
+        };
+        if cursor != CursorIcon::Default {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+    }
+
+    /// Start a Select-tool drag: a handle, the box itself, or an item.
+    fn start_select_drag(&mut self, ctx: &egui::Context, screen_pos: Pos2, viewport: Rect) {
+        self.drag_mode = DragMode::Idle;
+        let world = self.camera.screen_to_world(screen_pos, viewport);
+
+        // 1. The handles of the current selection win over everything.
+        if let Some(id) = self.selected.iter().next() {
+            if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
+                let box_on_screen = to_screen(item.bounds(ctx), &self.camera, viewport);
+                // For clicking, always check handles regardless of box size.
+                // handles_usable() is only for cursor display.
+                let handle_hit = select::hit(box_on_screen, screen_pos);
+                let kind = if item.can_rotate() && select::hit_rotate(box_on_screen, screen_pos) {
+                    Some(TransformKind::Rotate)
+                } else if let Some(handle) = handle_hit {
+                    Some(TransformKind::Resize(handle))
+                } else if box_on_screen.expand(PICK_SLOP).contains(screen_pos) {
+                    Some(TransformKind::Move)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    self.begin_transform(ctx, *id, kind, world);
+                    return;
+                }
+            }
+        }
+
+        // 2. An item under the pointer: pick it and start moving it.
+        if let Some(id) = self.pick(ctx, world) {
+            self.selected.insert(id);
+            self.begin_transform(ctx, id, TransformKind::Move, world);
+            return;
+        }
+
+        // 3. Empty space: let go of the selection.
+        self.selected.clear();
+    }
+
+    fn begin_transform(
+        &mut self,
+        ctx: &egui::Context,
+        id: uuid::Uuid,
+        kind: TransformKind,
+        start_pointer: Pos2,
+    ) {
+        let Some(item) = self.doc.items.iter().find(|item| item.id() == id) else {
+            return;
+        };
+        let start_rect = item.bounds(ctx);
+        let start = match &**item {
+            Item::Stroke(stroke) => StartShape::Stroke(stroke.points.clone()),
+            Item::Text(text) => StartShape::Text {
+                pos: text.pos,
+                width: text.width,
+                font_size: text.font_size,
+                text: text.text.clone(),
+            },
+            Item::Shape(shape) => StartShape::Shape(shape.clone()),
+            Item::Image(image) => StartShape::Image(image.clone()),
+        };
+        self.transform = Some(TransformDrag {
+            id,
+            kind,
+            start_pointer,
+            start_rect,
+            shape: start,
+            recorded: false,
+        });
+        self.drag_mode = DragMode::Transform;
+    }
+
+    /// Rebuild the selected item from its shape at the start of the drag.
+    fn drag_transform(&mut self, ctx: &egui::Context, pointer: Pos2) {
+        let Some(mut drag) = self.transform.take() else {
+            return;
+        };
+
+        // Do not create an undo step for a click that never moved.
+        let moved = pointer.distance(drag.start_pointer) * self.camera.zoom;
+        if !drag.recorded && moved < 1.0 {
+            self.transform = Some(drag);
+            return;
+        }
+
+        let change = match (&drag.shape, drag.kind) {
+            (StartShape::Stroke(points), TransformKind::Move) => {
+                let delta = pointer - drag.start_pointer;
+                Some(Change::Stroke(
+                    points
+                        .iter()
+                        .map(|p| InkPoint {
+                            pos: p.pos + delta,
+                            half_width: p.half_width,
+                        })
+                        .collect(),
+                ))
+            }
+            (StartShape::Stroke(points), TransformKind::Resize(handle)) => {
+                let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                // The line gets thicker or thinner with the box.
+                let width_scale = ((sx.abs() + sy.abs()) * 0.5).max(0.05);
+
+                Some(Change::Stroke(
+                    points
+                        .iter()
+                        .map(|p| InkPoint {
+                            pos: Pos2::new(
+                                anchor.x + (p.pos.x - anchor.x) * sx,
+                                anchor.y + (p.pos.y - anchor.y) * sy,
+                            ),
+                            half_width: p.half_width * width_scale,
+                        })
+                        .collect(),
+                ))
+            }
+            (StartShape::Stroke(points), TransformKind::Rotate) => {
+                let center = drag.start_rect.center();
+                let start_angle = (drag.start_pointer - center).angle();
+                let now_angle = (pointer - center).angle();
+                let (sin, cos) = (now_angle - start_angle).sin_cos();
+
+                Some(Change::Stroke(
+                    points
+                        .iter()
+                        .map(|p| {
+                            let v = p.pos - center;
+                            InkPoint {
+                                pos: center
+                                    + egui::vec2(v.x * cos - v.y * sin, v.x * sin + v.y * cos),
+                                half_width: p.half_width,
+                            }
+                        })
+                        .collect(),
+                ))
+            }
+            // Text boxes have no rotate knob, so this cannot happen.
+            (StartShape::Text { .. }, TransformKind::Rotate) => None,
+            (
+                StartShape::Text {
+                    pos,
+                    width,
+                    font_size,
+                    ..
+                },
+                TransformKind::Move,
+            ) => Some(Change::Text {
+                pos: *pos + (pointer - drag.start_pointer),
+                width: *width,
+                font_size: *font_size,
+            }),
+            (
+                StartShape::Text {
+                    pos,
+                    width,
+                    font_size,
+                    text,
+                },
+                TransformKind::Resize(handle),
+            ) => {
+                let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+
+                // Use uniform scale for text (average of sx, sy) for more intuitive feel.
+                // Only use independent sx/sy for non-corner handles.
+                let (scale_x, scale_y) = handle.scales();
+                let uniform_scale = if scale_x && scale_y {
+                    // Corner handle: use geometric mean for uniform scaling
+                    (sx.abs() * sy.abs()).sqrt() * (if sx * sy >= 0.0 { 1.0 } else { -1.0 })
+                } else if scale_x {
+                    sx
+                } else {
+                    sy
+                };
+                
+                let new_width = (*width * sx).clamp(40.0, 4000.0);
+                let new_font = (*font_size * uniform_scale).clamp(6.0, 300.0);
+
+                // Height follows from the new wrapping, so ask for it.
+                let probe = TextBox {
+                    pos: Pos2::ZERO,
+                    width: new_width,
+                    text: text.clone(),
+                    font_size: new_font,
+                    color: eframe::egui::Color32::PLACEHOLDER,
+                    id: Uuid::new_v4(),
+                };
+                let new_height = probe.height(ctx);
+
+                Some(Change::Text {
+                    pos: Pos2::new(
+                        if handle.is_left() {
+                            anchor.x - new_width
+                        } else {
+                            pos.x
+                        },
+                        if handle.is_top() {
+                            anchor.y - new_height
+                        } else {
+                            pos.y
+                        },
+                    ),
+                    width: new_width,
+                    font_size: new_font,
+                })
+            }
+            // Shapes are just geometry, so we copy the shape as it was when
+            // the drag started and move/stretch/turn every point.
+            (StartShape::Shape(shape), TransformKind::Move) => {
+                let mut moved = shape.clone();
+                moved.translate(pointer - drag.start_pointer);
+                Some(Change::Shape(moved))
+            }
+            (StartShape::Shape(shape), TransformKind::Resize(handle)) => {
+                let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                let mut resized = shape.clone();
+                resized.scale(anchor, sx, sy);
+                resized.normalize();
+                Some(Change::Shape(resized))
+            }
+            (StartShape::Shape(shape), TransformKind::Rotate) => {
+                // Use the shape's actual center (from raw bounds), not the padded bounds center
+                let center = shape.center();
+                let start_angle = (drag.start_pointer - center).angle();
+                let now_angle = (pointer - center).angle();
+                let mut rotated = shape.clone();
+                rotated.rotate(center, now_angle - start_angle);
+                Some(Change::Shape(rotated))
+            }
+            // Images are transformed just like shapes (they have translate, scale, rotate methods).
+            (StartShape::Image(image), TransformKind::Move) => {
+                let mut moved = image.clone();
+                moved.translate(pointer - drag.start_pointer);
+                Some(Change::Image(moved))
+            }
+            (StartShape::Image(image), TransformKind::Resize(handle)) => {
+                let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                let mut resized = image.clone();
+                resized.scale(anchor, sx, sy);
+                Some(Change::Image(resized))
+            }
+            (StartShape::Image(image), TransformKind::Rotate) => {
+                let center = image.bounds().center();
+                let start_angle = (drag.start_pointer - center).angle();
+                let now_angle = (pointer - center).angle();
+                let mut rotated = image.clone();
+                rotated.rotate(center, now_angle - start_angle);
+                Some(Change::Image(rotated))
+            }
+        };
+
+        let Some(change) = change else {
+            self.transform = Some(drag);
+            return;
+        };
+
+        if !drag.recorded {
+            // Remember the old shape first. `Arc::make_mut` below then clones
+            // the item instead of changing the copy history is holding.
+            self.history.record(self.doc.clone());
+            drag.recorded = true;
+        }
+
+        if let Some(item) = self.doc.items.iter_mut().find(|item| item.id() == drag.id) {
+            match change {
+                Change::Stroke(points) => {
+                    if let Item::Stroke(stroke) = Arc::make_mut(item) {
+                        stroke.points = points;
+                    }
+                }
+                Change::Text {
+                    pos,
+                    width,
+                    font_size,
+                } => {
+                    if let Item::Text(text) = Arc::make_mut(item) {
+                        text.pos = pos;
+                        text.width = width;
+                        text.font_size = font_size;
+                    }
+                }
+                Change::Shape(shape) => {
+                    if let Item::Shape(existing) = Arc::make_mut(item) {
+                        *existing = shape;
+                    }
+                }
+                Change::Image(image) => {
+                    if let Item::Image(existing) = Arc::make_mut(item) {
+                        *existing = image;
+                    }
+                }
+            }
+        }
+        self.transform = Some(drag);
+    }
+
+    fn delete_selected(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
+        // Remove all selected items
+        let ids: Vec<uuid::Uuid> = self.selected.iter().copied().collect();
+        for id in ids {
+            if let Some(pos) = self.doc.items.iter().position(|item| item.id() == id) {
+                self.history.record(self.doc.clone());
+                self.doc.items.remove(pos);
+            }
+        }
+        self.selected.clear();
+        self.transform = None;
+        self.drag_mode = DragMode::Idle;
+    }
+
+    /// Remove every item the eraser touches on its way to `screen_pos`.
+    fn erase_to(&mut self, _ctx: &egui::Context, screen_pos: Pos2, viewport: Rect) {
+        let world = self.camera.screen_to_world(screen_pos, viewport);
+        let from = self.erase_last.unwrap_or(world);
+        self.erase_last = Some(world);
+
+        let radius = ERASE_RADIUS / self.camera.zoom;
+
+        // Walk along the path so a fast sweep cannot jump over a thin line.
+        let steps = ((from.distance(world) / (radius * 0.5)).ceil() as usize).max(1);
+        let samples: Vec<Pos2> = (0..=steps)
+            .map(|i| from + (world - from) * (i as f32 / steps as f32))
+            .collect();
+
+        // Eraser only erases pen strokes (ink), not shapes, text, or images.
+        let touches = |item: &Item| match item {
+            Item::Stroke(stroke) => samples.iter().any(|p| stroke.hit(*p, radius)),
+            _ => false,
+        };
+        let any = self.doc.items.iter().any(|item| touches(item.as_ref()));
+        if !any {
+            return;
+        }
+
+        if !self.erase_recorded {
+            self.history.record(self.doc.clone());
+            self.erase_recorded = true;
+        }
+        self.doc.items.retain(|item| !touches(item.as_ref()));
+        self.selected.clear();
+    }
+
+    /// The topmost item within reach of `world`.
+    fn pick(&self, ctx: &egui::Context, world: Pos2) -> Option<uuid::Uuid> {
+        let tolerance = PICK_SLOP / self.camera.zoom;
+        (0..self.doc.items.len())
+            .rev()
+            .find(|&index| self.doc.items[index].hit(ctx, world, tolerance))
+            .map(|index| self.doc.items[index].id())
+    }
+
+    /// What cursor the Select tool should show at this screen position.
+    fn hover_cursor(&self, ctx: &egui::Context, screen_pos: Pos2, viewport: Rect) -> CursorIcon {
+        if let Some(index) = self.selected.iter().next() {
+            if let Some(item) = self.doc.items.get(index) {
+                let box_on_screen = to_screen(item.bounds(ctx), &self.camera, viewport);
+                if item.can_rotate() && select::hit_rotate(box_on_screen, screen_pos) {
+                    return CursorIcon::Grab;
+                }
+                if handles_usable(box_on_screen) {
+                    if let Some(handle) = select::hit(box_on_screen, screen_pos) {
+                        return handle.cursor();
+                    }
+                }
+                if box_on_screen.expand(PICK_SLOP).contains(screen_pos) {
+                    return CursorIcon::Move;
+                }
+            }
+        }
+
+        let world = self.camera.screen_to_world(screen_pos, viewport);
+        if self.pick(ctx, world).is_some() {
+            CursorIcon::PointingHand
+        } else {
+            CursorIcon::Default
+        }
+    }
+
+    // ----------------------------------------------------------------- text
+
+    /// The Text tool was clicked. Edit a box if one is under the pointer,
+    /// otherwise start a new one there.
+    fn text_tool_click(&mut self, ctx: &egui::Context, screen_pos: Pos2, viewport: Rect) {
+        let world = self.camera.screen_to_world(screen_pos, viewport);
+        if let Some(id) = self.pick(ctx, world) {
+            if let Some(item) = self.doc.items.iter().find(|item| item.id() == id) {
+                if matches!(&**item, Item::Text(_)) {
+                    self.start_text_edit(id);
+                    return;
+                }
+            }
+        }
+        self.start_new_text(world);
+    }
+
+    fn start_new_text(&mut self, world: Pos2) {
+        self.cancel_drag();
+        self.selected.clear();
+        let mut draft = TextBox::new(world);
+        draft.color = self.settings.primary_color;
+        self.editing = Some(TextEditState {
+            pos: draft.pos,
+            width: draft.width,
+            font_size: draft.font_size,
+            text: draft.text,
+            id: None,
+            created: false,
+            recorded: false,
+            request_focus: true,
+        });
+    }
+
+    fn start_text_edit(&mut self, id: uuid::Uuid) {
+        let Some(item) = self.doc.items.iter().find(|item| item.id() == id) else {
+            return;
+        };
+        let Item::Text(text) = &**item else {
+            return;
+        };
+        // Copy what we need before borrowing `self` again.
+        let pos = text.pos;
+        let width = text.width;
+        let font_size = text.font_size;
+        let content = text.text.clone();
+
+        self.cancel_drag();
+        self.selected.clear();
+        self.editing = Some(TextEditState {
+            pos,
+            width,
+            font_size,
+            text: content,
+            id: Some(id),
+            created: false,
+            recorded: false,
+            request_focus: true,
+        });
+    }
+
+    /// Copy the typing buffer into the document, recording undo the first
+    /// time something actually changes.
+    fn apply_edit_text(&mut self) {
+        let Some(edit) = &mut self.editing else {
+            return;
+        };
+        let text = edit.text.clone();
+
+        if let Some(index) = edit.id {
+            let unchanged = match self.doc.items.iter().find(|item| item.id() == index).map(|item| &**item) {
+                Some(Item::Text(existing)) => existing.text == text,
+                _ => true,
+            };
+            if unchanged {
+                return;
+            }
+            if !edit.recorded {
+                self.history.record(self.doc.clone());
+                edit.recorded = true;
+            }
+            if let Some(item) = self.doc.items.iter_mut().find(|item| item.id() == index) {
+                if let Item::Text(existing) = Arc::make_mut(item) {
+                    existing.text = text;
+                }
+            }
+        } else if !text.trim().is_empty() {
+            // First real character of a new box: remember the page before it
+            // existed, then add it.
+            self.history.record(self.doc.clone());
+            let index = self.doc.items.len();
+            self.doc.items.push(Arc::new(Item::Text(TextBox {
+                pos: edit.pos,
+                width: edit.width,
+                text: text.clone(),
+                font_size: edit.font_size,
+                color: self.settings.primary_color,
+                id: Uuid::new_v4(),
+            })));
+            edit.id = Some(Uuid::new_v4());
+            edit.created = true;
+            edit.recorded = true;
+        }
+    }
+
+    /// Close the typing box, keeping it only if it has text.
+    fn finish_text_edit(&mut self) {
+        let Some(edit) = self.editing.take() else {
+            return;
+        };
+        self.editor_rect = None;
+
+        let Some(id) = edit.id else {
+            // Nothing was ever typed, so nothing was added.
+            return;
+        };
+
+        if edit.text.trim().is_empty() {
+            // An emptied box disappears. If this edit created it, the undo
+            // step would restore an empty box, so drop that step too.
+            if edit.created && edit.recorded {
+                self.history.discard_last();
+            }
+            if let Some(pos) = self.doc.items.iter().position(|item| item.id() == id) {
+                self.doc.items.remove(pos);
+            }
+            self.selected.clear();
+            return;
+        }
+
+        if let Some(pos) = self.doc.items.iter().position(|item| item.id() == id) {
+            self.selected.insert(self.doc.items[pos].id());
+        }
+    }
+
+    /// The floating text editor, drawn over the canvas while typing.
+    fn text_editor(&mut self, ui: &mut egui::Ui, viewport: Rect) {
+        let mut changed = false;
+        let mut new_rect = None;
+
+        if let Some(edit) = &mut self.editing {
+            let zoom = self.camera.zoom;
+            let origin = self
+                .camera
+                .world_to_screen(edit.pos + egui::vec2(PADDING, PADDING), viewport);
+            let wrap = (edit.width - 2.0 * PADDING).max(16.0) * zoom;
+            let font = egui::FontId::proportional((edit.font_size * zoom).max(1.0));
+
+            let area = egui::Area::new(egui::Id::unique("emerald_text_editor"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(origin)
+                .movable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(wrap);
+                    let output = egui::TextEdit::multiline(&mut edit.text)
+                        .id_salt("emerald_text_edit")
+                        .font(font)
+                        .desired_width(wrap)
+                        .desired_rows(1)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO)
+                        .show(ui);
+
+                    if edit.request_focus {
+                        output.response.request_focus();
+                        edit.request_focus = false;
+                    }
+                    changed = output.response.changed();
+                });
+
+            new_rect = Some(area.response.rect);
+        }
+
+        self.editor_rect = new_rect;
+        if changed {
+            self.apply_edit_text();
+        }
+    }
+
+    // ------------------------------------------------------------------ ink
+
+    /// Add one pen sample to the stroke that is being drawn.
+    fn add_ink(&mut self, screen_pos: egui::Pos2, viewport: egui::Rect, pen: &pen::PenState) {
+        let Some(stroke) = &mut self.current else {
+            return;
+        };
+
+        let world = self.camera.screen_to_world(screen_pos, viewport);
+
+        // Skip samples that are almost on top of the previous one, so holding
+        // the pen still does not build up thousands of points.
+        if let Some(last) = stroke.points.last() {
+            if last.pos.distance(world) * self.camera.zoom < 0.7 {
+                return;
+            }
+        }
+
+        // A mouse has no pressure, so treat it as a full press. That makes the
+        // size slider exact for mouse drawing.
+        let pressure = if self.using_pen {
+            pen.pressure.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        // Tilt: nothing happens below 35 degrees. Past that the line widens,
+        // like shading with the side of a pencil. A mouse has no tilt.
+        let tilt = if self.using_pen {
+            ((pen.angle_degrees() - 35.0) / 45.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let half_width = self.settings.brush_half_width(pressure, tilt);
+
+        stroke.points.push(InkPoint {
+            pos: world,
+            half_width,
+        });
+    }
+
+    fn finish_stroke(&mut self) {
+        if let Some(stroke) = self.current.take() {
+            if stroke.is_empty() {
+                return;
+            }
+            // Remember the document as it was, then add the new stroke.
+            self.history.record(self.doc.clone());
+            self.doc.items.push(Arc::new(Item::Stroke(stroke)));
+        }
+    }
+
+    /// The drag ended: put the finished shape on the page.
+    fn finish_shape(&mut self) {
+        let Some(shape) = self.shape_preview.take() else {
+            return;
+        };
+        self.shape_start = None;
+
+        // A click that never moved should not leave a tiny dot behind.
+        let size = shape.size();
+        if size.x * self.camera.zoom < 3.0 && size.y * self.camera.zoom < 3.0 {
+            return;
+        }
+
+        self.history.record(self.doc.clone());
+        self.doc.items.push(Arc::new(Item::Shape(shape)));
+    }
+
+    /// Handle an action from the sidebar.
+    fn handle_sidebar_action(&mut self, action: SidebarAction) {
+        match action {
+            SidebarAction::LoadPage { folder_id, page_id } => {
+                // Save current page first if we have one.
+                self.save_current_page();
+
+                // Load the new page.
+                if let Some(page_file) = load_page(&folder_id, &page_id) {
+                    self.paper = page_file.paper.clone();
+                    self.camera = page_file.camera;
+                    self.doc = Document::from_serializable(page_file.document);
+                    self.history = History::new(HISTORY_LIMIT); // Reset history on page load.
+                    self.selected.clear();
+                    self.transform = None;
+
+                    self.sidebar.current_paper = page_file.paper;
+                    self.sidebar.current_folder_id = Some(folder_id.clone());
+                    self.sidebar.current_page_id = Some(page_id.clone());
+                    self.sidebar.current_page_title = page_file.meta.title;
+                    self.sidebar.selected_page = Some((folder_id.clone(), page_id.clone()));
+                    self.sidebar.dirty = false;
+                    self.sidebar.last_auto_save = std::time::Instant::now();
+
+                    self.current_folder_id = Some(folder_id);
+                    self.current_page_id = Some(page_id);
+                }
+            }
+            SidebarAction::NewPage { folder_id } => {
+                let title = if self.sidebar.new_page_title.trim().is_empty() {
+                    "Untitled"
+                } else {
+                    self.sidebar.new_page_title.trim()
+                };
+                let paper = folder_default_paper(&folder_id);
+                if let Ok(meta) = create_page(&folder_id, title, paper.clone()) {
+                    // Save current page first.
+                    self.save_current_page();
+
+                    // Load the new page.
+                    self.paper = paper.clone();
+                    self.camera = Camera::default();
+                    self.doc = Document::default();
+                    self.history = History::new(HISTORY_LIMIT);
+                    self.selected.clear();
+                    self.transform = None;
+
+                    self.sidebar.current_paper = paper;
+                    self.sidebar.current_folder_id = Some(folder_id.clone());
+                    self.sidebar.current_page_id = Some(meta.id.clone());
+                    self.sidebar.current_page_title = meta.title;
+                    self.sidebar.selected_page = Some((folder_id.clone(), meta.id.clone()));
+                    self.sidebar.dirty = false;
+                    self.sidebar.last_auto_save = std::time::Instant::now();
+
+                    self.current_folder_id = Some(folder_id);
+                    self.current_page_id = Some(meta.id);
+                    self.sidebar.new_page_title.clear();
+                    self.sidebar.refresh(); // Reload to show new page in sidebar.
+                }
+            }
+            SidebarAction::DeletePage { folder_id, page_id } => {
+                let _ = delete_page(&folder_id, &page_id);
+                // If we deleted the current page, clear it.
+                if self.current_page_id.as_ref() == Some(&page_id)
+                    && self.current_folder_id.as_ref() == Some(&folder_id)
+                {
+                    self.current_page_id = None;
+                    self.current_folder_id = Some(folder_id);
+                    self.doc = Document::default();
+                    self.sidebar.current_page_id = None;
+                    self.sidebar.current_page_title = "Untitled".to_string();
+                    self.sidebar.selected_page = None;
+                }
+                self.sidebar.refresh();
+            }
+            SidebarAction::RenamePage {
+                folder_id,
+                page_id,
+                new_title,
+            } => {
+                let _ = rename_page(&folder_id, &page_id, &new_title);
+                if self.current_page_id.as_ref() == Some(&page_id)
+                    && self.current_folder_id.as_ref() == Some(&folder_id)
+                {
+                    self.sidebar.current_page_title = new_title;
+                }
+                self.sidebar.refresh();
+            }
+            SidebarAction::NewFolder {
+                name,
+                default_paper,
+            } => {
+                if let Ok(meta) = create_folder(&name, default_paper) {
+                    self.sidebar.refresh();
+                    // Optionally auto-create a page in the new folder.
+                    let _ = create_page(&meta.id, "Untitled", folder_default_paper(&meta.id));
+                    self.sidebar.refresh();
+                }
+                self.sidebar.show_new_folder_dialog = false;
+            }
+            SidebarAction::DeleteFolder { folder_id } => {
+                let _ = delete_folder(&folder_id);
+                if self.current_folder_id.as_ref() == Some(&folder_id) {
+                    self.current_folder_id = None;
+                    self.current_page_id = None;
+                    self.doc = Document::default();
+                    self.sidebar.current_folder_id = None;
+                    self.sidebar.current_page_id = None;
+                    self.sidebar.current_page_title = "Untitled".to_string();
+                    self.sidebar.selected_page = None;
+                }
+                self.sidebar.refresh();
+            }
+            SidebarAction::RenameFolder {
+                folder_id,
+                new_name,
+            } => {
+                // For now, we don't have a rename_folder in storage, but we can
+                // update the .folder.json name field.
+                // This would require reading and rewriting the folder meta.
+                // Skip for now - would need to add to storage.rs.
+                let _ = folder_id; // silence warning
+                let _ = new_name;
+                self.sidebar.refresh();
+            }
+            SidebarAction::UpdatePaper(paper) => {
+                self.paper = paper.clone();
+                self.sidebar.current_paper = paper;
+                self.sidebar.dirty = true;
+            }
+            SidebarAction::UpdateFolderDefaultPaper { folder_id, paper } => {
+                let _ = set_folder_default_paper(&folder_id, paper);
+            }
+            SidebarAction::ShowNewFolderDialog => {
+                self.sidebar.show_new_folder_dialog = true;
+                self.sidebar.new_folder_name.clear();
+            }
+            SidebarAction::ShowNewPageDialog { folder_id } => {
+                self.sidebar.show_new_page_dialog = Some(folder_id);
+                self.sidebar.new_page_title.clear();
+            }
+            SidebarAction::ShowSettingsDialog => {
+                self.sidebar.show_settings_dialog = true;
+            }
+            SidebarAction::UpdateShortcut { action, shortcut } => {
+                self.settings.set_shortcut(action, shortcut);
+                let _ = self.settings.save();
+                // If we were editing this shortcut, clear the editing state.
+                if self.sidebar.editing_shortcut == Some(action) {
+                    self.sidebar.editing_shortcut = None;
+                }
+            }
+            SidebarAction::ResetAllShortcuts => {
+                self.settings.reset_all_shortcuts();
+                let _ = self.settings.save();
+            }
+        }
+    }
+
+    /// Save the current page to disk.
+    fn save_current_page(&mut self) {
+        if let (Some(folder_id), Some(page_id)) = (&self.current_folder_id, &self.current_page_id) {
+            let title = &self.sidebar.current_page_title;
+            if let Err(e) = save_page(
+                folder_id,
+                page_id,
+                title,
+                &self.paper,
+                self.camera,
+                &self.doc,
+            ) {
+                eprintln!("Save failed: {}", e);
+            } else {
+                self.sidebar.dirty = false;
+            }
+        }
+    }
+
+    /// Auto-save the current page periodically (every 2 seconds).
+    fn maybe_auto_save(&mut self) {
+        if self.sidebar.dirty {
+            if self.sidebar.last_auto_save.elapsed().as_secs_f32() >= 2.0 {
+                self.save_current_page();
+                self.sidebar.last_auto_save = std::time::Instant::now();
+            }
+        }
+    }
+
+    /// Write brush settings to disk after a short pause, so holding [ or ]
+    /// does not write the file on every key repeat.
+    fn maybe_save_settings(&mut self) {
+        if self.settings_dirty && self.last_settings_save.elapsed().as_secs_f32() >= 0.5 {
+            let _ = self.settings.save();
+            self.settings_dirty = false;
+            self.last_settings_save = std::time::Instant::now();
+        }
+    }
+
+    /// Paste an image from clipboard at the given world position.
+    fn paste_image(&mut self, image: arboard::ImageData<'_>, world: Pos2) {
+        // Save to assets folder.
+        let (folder_id, _page_id) = match (&self.current_folder_id, &self.current_page_id) {
+            (Some(f), Some(p)) => (f, p),
+            _ => return, // No page to save to
+        };
+
+        let assets_dir = crate::storage::notes_root().join(folder_id).join("assets");
+        if let Err(e) = std::fs::create_dir_all(&assets_dir) {
+            eprintln!("Failed to create assets directory: {}", e);
+            return;
+        }
+
+        let filename = format!("image-{}.png", uuid::Uuid::new_v4());
+        let image_path = assets_dir.join(&filename);
+
+        // Convert clipboard image data to RGBA format.
+        // arboard returns bytes in platform-specific format (RGBA on macOS since arboard 3.x).
+        let width = image.width as u32;
+        let height = image.height as u32;
+
+        // arboard::ImageData::bytes is documented as straight RGBA (unmultiplied alpha).
+        // Just use the bytes directly - no channel swap needed.
+        let rgba_bytes: Vec<u8> = image.bytes.into_owned();
+
+        // Save image.
+        let rgba = match image::RgbaImage::from_raw(width, height, rgba_bytes) {
+            Some(img) => img,
+            None => return,
+        };
+
+        if let Err(e) = rgba.save(&image_path) {
+            eprintln!("Failed to save image: {}", e);
+            return;
+        }
+
+        // Create image item.
+        let relative_path = format!("{}/assets/{}", folder_id, filename);
+        let image_item = Image::new(
+            relative_path,
+            world,
+            image.width as f32,
+            image.height as f32,
+        );
+
+        self.history.record(self.doc.clone());
+        self.doc.items.push(Arc::new(Item::Image(image_item)));
+        self.sidebar.dirty = true;
+    }
+
+    /// Paste an egui ColorImage (from Event::PasteImage) at the given world position.
+    fn paste_egui_image(&mut self, image: Arc<egui::ColorImage>, world: Pos2) {
+        // Save to assets folder.
+        let (folder_id, _page_id) = match (&self.current_folder_id, &self.current_page_id) {
+            (Some(f), Some(p)) => (f, p),
+            _ => return, // No page to save to
+        };
+
+        let assets_dir = crate::storage::notes_root().join(folder_id).join("assets");
+        if let Err(e) = std::fs::create_dir_all(&assets_dir) {
+            eprintln!("Failed to create assets directory: {}", e);
+            return;
+        }
+
+        let filename = format!("image-{}.png", uuid::Uuid::new_v4());
+        let image_path = assets_dir.join(&filename);
+
+        // Convert egui ColorImage to RGBA bytes.
+        let [width, height] = image.size;
+        let mut rgba_bytes = Vec::with_capacity(width * height * 4);
+        for pixel in &image.pixels {
+            let [r, g, b, a] = pixel.to_array();
+            rgba_bytes.extend_from_slice(&[r, g, b, a]);
+        }
+
+        // Save image.
+        let rgba = match image::RgbaImage::from_raw(width as u32, height as u32, rgba_bytes) {
+            Some(img) => img,
+            None => return,
+        };
+
+        if let Err(e) = rgba.save(&image_path) {
+            eprintln!("Failed to save image: {}", e);
+            return;
+        }
+
+        // Create image item.
+        let relative_path = format!("{}/assets/{}", folder_id, filename);
+        let image_item = Image::new(relative_path, world, width as f32, height as f32);
+
+        self.history.record(self.doc.clone());
+        self.doc.items.push(Arc::new(Item::Image(image_item)));
+        self.sidebar.dirty = true;
+    }
+
+    /// Copy an image to the clipboard.
+    fn copy_image_to_clipboard(&self, image: &Image) {
+        let image_path = crate::storage::notes_root().join(&image.path);
+        let img = match image::ImageReader::open(&image_path) {
+            Ok(reader) => match reader.decode() {
+                Ok(img) => img,
+                Err(e) => {
+                    eprintln!("Failed to decode image for copy: {}", e);
+                    return;
+                }
+            },
+            Err(e) => {
+                eprintln!("Failed to open image for copy: {}", e);
+                return;
+            }
+        };
+
+        let rgba_image = img.to_rgba8();
+        let width = rgba_image.width();
+        let height = rgba_image.height();
+        let bytes: Vec<u8> = rgba_image.into_raw();
+
+        let image_data = arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: bytes.into(),
+        };
+
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if let Err(e) = clipboard.set_image(image_data) {
+                eprintln!("Failed to copy image to clipboard: {}", e);
+            }
+        }
+    }
+
+    /// Show a context menu for an image with Copy/Paste options.
+    #[allow(dead_code)]
+    fn show_image_context_menu(&mut self, _ui: &mut egui::Ui, _index: usize) {
+        // Deprecated - use context_menu field instead
+    }
+
+    fn drop_image_file(&mut self, path: &std::path::Path, viewport: egui::Rect) {
+        let center = self.camera.screen_to_world(viewport.center(), viewport);
+
+        // Copy to assets folder.
+        let (folder_id, _page_id) = match (&self.current_folder_id, &self.current_page_id) {
+            (Some(f), Some(p)) => (f, p),
+            _ => return,
+        };
+
+        let assets_dir = crate::storage::notes_root().join(folder_id).join("assets");
+        std::fs::create_dir_all(&assets_dir).ok();
+
+        let filename = format!("image-{}.png", uuid::Uuid::new_v4());
+        let dest_path = assets_dir.join(&filename);
+
+        if std::fs::copy(path, &dest_path).is_err() {
+            return;
+        }
+
+        // Load dimensions.
+        let (w, h) = crate::image_item::load_image_dimensions(path).unwrap_or((800, 600));
+
+        let relative_path = format!("{}/assets/{}", folder_id, filename);
+        let image_item = Image::new(relative_path, center, w as f32, h as f32);
+
+        self.history.record(self.doc.clone());
+        self.doc.items.push(Arc::new(Item::Image(image_item)));
+        self.sidebar.dirty = true;
+    }
+
+    /// Check if a file is an image by extension.
+    fn is_image_file(path: &std::path::Path) -> bool {
+        matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_lowercase())
+                .as_deref(),
+            Some("png") | Some("jpg") | Some("jpeg") | Some("gif") | Some("bmp") | Some("webp")
+        )
+    }
+}
+
+/// Page-space rectangle -> screen-space rectangle.
+fn to_screen(world: Rect, camera: &Camera, viewport: Rect) -> Rect {
+    Rect::from_min_max(
+        camera.world_to_screen(world.min, viewport),
+        camera.world_to_screen(world.max, viewport),
+    )
+}
+
+/// Are the eight handles spread out enough to be clickable one by one?
+fn handles_usable(box_on_screen: Rect) -> bool {
+    box_on_screen.width() >= MIN_HANDLE_BOX || box_on_screen.height() >= MIN_HANDLE_BOX
+}
+
+/// Work out how far a resize handle has been dragged.
+///
+/// Returns the fixed point (the opposite side of the box) and the stretch
+/// factor for each axis: 1.0 means "unchanged", 2.0 "twice as wide".
+fn resize_factors(rect: Rect, handle: Handle, pointer: Pos2) -> (Pos2, f32, f32) {
+    let anchor = handle.anchor(rect);
+    let moving = handle.position(rect);
+    let (scale_x, scale_y) = handle.scales();
+
+    let sx = if scale_x && (moving.x - anchor.x).abs() > 1e-4 {
+        // Allow negative scaling (flipping) but clamp magnitude to prevent extreme values
+        let raw_sx = (pointer.x - anchor.x) / (moving.x - anchor.x);
+        raw_sx.clamp(-20.0, 20.0)
+    } else {
+        1.0
+    };
+    let sy = if scale_y && (moving.y - anchor.y).abs() > 1e-4 {
+        let raw_sy = (pointer.y - anchor.y) / (moving.y - anchor.y);
+        raw_sy.clamp(-20.0, 20.0)
+    } else {
+        1.0
+    };
+
+    (anchor, sx, sy)
+}
+impl eframe::App for EmeraldNote {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Count frames for FPS debug printing.
+        self.debug_frame_count += 1;
+        let now = std::time::Instant::now();
+        if now.duration_since(self.debug_frame_last_print).as_secs_f32() >= 1.0 {
+            println!("FPS: {}", self.debug_frame_count);
+            self.debug_frame_count = 0;
+            self.debug_frame_last_print = now;
+        }
+
+        let pen = pen::read();
+
+        // A click outside the typing box, or Escape, means "I am done".
+        // This runs before the toolbar so a click on a button still works.
+        let mut closed_editor = false;
+        if self.editing.is_some() {
+            let (escape, clicked_away) = ui.input(|i| {
+                let escape = i.key_pressed(Key::Escape);
+                let clicked_away = i.pointer.any_pressed()
+                    && i.pointer.interact_pos().map_or(false, |pos| {
+                        self.editor_rect.map_or(true, |rect| !rect.contains(pos))
+                    });
+                (escape, clicked_away)
+            });
+            if escape || clicked_away {
+                self.finish_text_edit();
+                closed_editor = true;
+            }
+        }
+
+        // Sidebar on the left.
+        let sidebar_action = {
+            let mut action = None;
+            let ctx = ui.ctx().clone();
+            Panel::left("sidebar")
+                .resizable(true)
+                .default_size(260.0)
+                .min_size(200.0)
+                .max_size(400.0)
+                .show(ui, |ui| {
+                    action = self.sidebar.ui(ui, &ctx, &self.settings);
+                });
+            action
+        };
+
+        // Handle sidebar actions.
+        if let Some(action) = sidebar_action {
+            self.handle_sidebar_action(action);
+        }
+
+        // Handle shortcut editing: if a shortcut is being edited, listen for key press.
+        if let Some(action) = self.sidebar.editing_shortcut {
+            let input = ui.input(|i| i.clone());
+            if input.key_pressed(Key::Escape) {
+                self.sidebar.editing_shortcut = None;
+            } else {
+                // Look for any key press with modifiers.
+                for event in &input.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        // Skip modifier-only keys (Shift, Control, Alt, Meta are in modifiers, not Key).
+                        // Arrow keys are also not great for shortcuts.
+                        let is_modifier = matches!(
+                            key,
+                            Key::ArrowUp
+                                | Key::ArrowDown
+                                | Key::ArrowLeft
+                                | Key::ArrowRight
+                                | Key::Tab
+                                | Key::Backspace
+                                | Key::Enter
+                        );
+                        if is_modifier {
+                            continue;
+                        }
+                        let shortcut = crate::settings::Shortcut {
+                            // `key.name()` is the form `Key::from_name` understands
+                            // (e.g. "OpenBracket"), unlike the Debug form.
+                            key: key.name().to_string(),
+                            ctrl: modifiers.ctrl,
+                            shift: modifiers.shift,
+                            alt: modifiers.alt,
+                            meta: modifiers.mac_cmd || modifiers.command,
+                        };
+                        self.settings.set_shortcut(action, Some(shortcut));
+                        let _ = self.settings.save();
+                        self.sidebar.editing_shortcut = None;
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.top_bar(ui);
+        self.brush_panel(ui.ctx());
+        self.color_picker_panel(ui.ctx());
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let (response, painter) =
+                ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
+            let viewport = response.rect;
+
+            // Handle dropped files.
+            let input = ui.input(|i| i.clone());
+            let dropped_files = &input.raw.dropped_files;
+            if !dropped_files.is_empty() {
+                for file in dropped_files {
+                    let path = file.path();
+                    if Self::is_image_file(&path) {
+                        self.drop_image_file(&path, viewport);
+                    }
+                }
+            }
+
+            // Handle right-click context menu anywhere on the canvas.
+            if response.secondary_clicked() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let world = self.camera.screen_to_world(pos, viewport);
+                    // Check items in reverse order (topmost first) for hit test.
+                    let clicked_item_index = (0..self.doc.items.len()).rev().find(|&i| {
+                        self.doc.items[i].hit(ui.ctx(), world, PICK_SLOP / self.camera.zoom)
+                    });
+                    // Open menu at click position; index is None if clicking empty space.
+                    self.context_menu = Some(ContextMenuState { pos, index: clicked_item_index });
+                }
+            }
+
+            // Show context menu if open — persists until an action is taken.
+            if let Some(menu) = self.context_menu.clone() {
+                let mut close_menu = false;
+                let has_selection = menu.index.is_some();
+                let is_image = menu.index.is_some_and(|idx| {
+                    matches!(
+                        self.doc.items.get(idx),
+                        Some(item) if matches!(&**item, Item::Image(_))
+                    )
+                });
+                let world_pos = self.camera.screen_to_world(menu.pos, viewport);
+
+                egui::Window::new("Canvas Menu")
+                    .fixed_pos(menu.pos)
+                    .auto_sized()
+                    .show(ui.ctx(), |ui| {
+                        // Copy: only enabled when an image is right-clicked.
+                        if is_image {
+                            if ui.button("Copy Image").clicked() {
+                                if let Some(index) = menu.index {
+                                    let image_clone = self.doc.items.get(index).and_then(|item| {
+                                        if let Item::Image(img) = &**item {
+                                            Some(img.clone())
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    if let Some(img) = image_clone {
+                                        self.copy_image_to_clipboard(&img);
+                                    }
+                                }
+                                close_menu = true;
+                            }
+                        } else {
+                            ui.add_enabled(false, egui::Button::new("Copy Image"));
+                        }
+
+                        // Paste: always available if clipboard has an image.
+                        if ui.button("Paste Image").clicked() {
+                            if let Some(mut clipboard) = arboard::Clipboard::new().ok() {
+                                if let Ok(clip_img) = clipboard.get_image() {
+                                    self.paste_image(clip_img, world_pos);
+                                }
+                            }
+                            close_menu = true;
+                        }
+
+                        // Delete: only enabled when an item is right-clicked.
+                        if has_selection {
+                            if ui.button("Delete").clicked() {
+                                if let Some(index) = menu.index {
+                                    self.history.record(self.doc.clone());
+                                    self.doc.items.remove(index);
+                                    self.sidebar.dirty = true;
+                                    if self.selected == Some(index) {
+                                        self.selected.clear();
+                                    }
+                                }
+                                close_menu = true;
+                            }
+                        } else {
+                            ui.add_enabled(false, egui::Button::new("Delete"));
+                        }
+                    });
+                if close_menu {
+                    self.context_menu = None;
+                }
+            }
+
+            // The editor is a separate layer above the canvas.
+            self.text_editor(ui, viewport);
+
+            // The click that closed the editor is not also a canvas action.
+            if !closed_editor {
+                self.handle_input(ui, &response, viewport, &pen);
+            }
+
+            paper::paint(&painter, viewport, &self.camera, &self.paper);
+
+            let edited_index = self.editing.as_ref().and_then(|edit| edit.id);
+            for (index, item) in self.doc.items.iter().enumerate() {
+                // The live editor shows this one instead.
+                if edited_index == Some(index) {
+                    continue;
+                }
+                match &**item {
+                    Item::Stroke(stroke) => {
+                        stroke.paint_smooth(&painter, &self.camera, viewport, stroke.color);
+                    }
+                    Item::Text(text) => {
+                        text.paint(&painter, &self.camera, viewport, text.color);
+                    }
+                    Item::Shape(shape) => {
+                        shape.paint(&painter, &self.camera, viewport, shape.color);
+                    }
+                    Item::Image(image) => {
+                        image.paint(&painter, &self.camera, viewport, ui.ctx(), &crate::storage::notes_root(), &mut self.image_textures);
+                    }
+                }
+            }
+            if let Some(stroke) = &self.current {
+                stroke.paint_smooth(&painter, &self.camera, viewport, stroke.color);
+            }
+            // The shape being dragged out right now.
+            if let Some(shape) = &self.shape_preview {
+                shape.paint(&painter, &self.camera, viewport, shape.color);
+            }
+
+            // Debug: draw raw pen samples as dots.
+            if self.debug_pen {
+                let samples = crate::pen::debug_take_samples();
+                if !samples.is_empty() {
+                    self.debug_pen_count += samples.len() as u32;
+                    let now = std::time::Instant::now();
+                    if now.duration_since(self.debug_pen_last_print).as_secs_f32() >= 1.0 {
+                        println!("Pen samples/sec: {}", self.debug_pen_count);
+                        self.debug_pen_count = 0;
+                        self.debug_pen_last_print = now;
+                    }
+                    // Draw a small red dot at each raw sample position.
+                    // sample.pos is already in egui coordinates (converted in pen.rs).
+                    for sample in &samples {
+                        painter.circle_filled(
+                            sample.pos,
+                            3.0,
+                            egui::Color32::from_rgb(255, 80, 80),
+                        );
+                        // Also draw pressure as circle size.
+                        let pressure_radius = 3.0 + sample.pressure * 8.0;
+                        painter.circle_stroke(
+                            sample.pos,
+                            pressure_radius,
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 150, 150)),
+                        );
+                    }
+
+                    // Draw corner and center markers of the CANVAS area for alignment check.
+                    // These are in egui viewport coordinates.
+                    let canvas_center = viewport.center();
+                    let corners = [
+                        viewport.min,
+                        viewport.max,
+                        egui::Pos2::new(viewport.min.x, viewport.max.y),
+                        egui::Pos2::new(viewport.max.x, viewport.min.y),
+                    ];
+                    for corner in &corners {
+                        painter.circle_stroke(
+                            *corner,
+                            8.0,
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 255, 100)),
+                        );
+                    }
+                    painter.circle_stroke(
+                        canvas_center,
+                        8.0,
+                        egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 255, 100)),
+                    );
+                }
+            }
+
+            // A thin outline around the box being typed in.
+            if let Some(edit) = &self.editing {
+                let probe = TextBox {
+                    pos: edit.pos,
+                    width: edit.width,
+                    text: edit.text.clone(),
+                    font_size: edit.font_size,
+                    color: eframe::egui::Color32::PLACEHOLDER,
+                    id: Uuid::new_v4(),
+                };
+                let outline = to_screen(probe.bounds(ui.ctx()), &self.camera, viewport);
+                painter.rect_stroke(
+                    outline,
+                    2.0,
+                    egui::Stroke::new(1.0, ACCENT),
+                    egui::StrokeKind::Outside,
+                );
+            }
+
+            // The selection box sits on top of the items.
+            if self.tool == Tool::Select && self.editing.is_none() {
+                if let Some(index) = self.selected.iter().next() {
+                    if let Some(item) = self.doc.items.get(index) {
+                        let box_on_screen =
+                            to_screen(item.bounds(ui.ctx()), &self.camera, viewport);
+                        select::paint(&painter, box_on_screen, item.can_rotate());
+                    }
+                }
+            }
+
+            // Brush cursor: only show when hovering over canvas.
+            if self.tool == Tool::Pen {
+                if let Some(pos) = response.hover_pos() {
+                    // Only draw brush preview and hide system cursor when over canvas.
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                    let radius = (self.settings.brush_size * 0.5 * self.camera.zoom).max(0.5);
+                    let color = self.settings.primary_color;
+                    // Outer ring in primary color.
+                    painter.circle_stroke(
+                        pos,
+                        radius,
+                        egui::Stroke::new(2.0, color),
+                    );
+                    // Inner ring for contrast.
+                    painter.circle_stroke(
+                        pos,
+                        radius * 0.8,
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(220)),
+                    );
+                } else {
+                    // Not over canvas: show normal cursor.
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                }
+            }
+
+            // A ring showing how much the eraser will take away.
+            if self.tool == Tool::Eraser {
+                let pointer = response
+                    .hover_pos()
+                    .or_else(|| response.interact_pointer_pos());
+                if let Some(pos) = pointer {
+                    painter.circle_stroke(
+                        pos,
+                        ERASE_RADIUS,
+                        egui::Stroke::new(1.5, egui::Color32::from_gray(200)),
+                    );
+                }
+            }
+
+            painter.text(
+                viewport.left_bottom() + egui::vec2(16.0, -14.0),
+                egui::Align2::LEFT_BOTTOM,
+                "Shapes: pick one, then drag to draw it.   Select: drag to move, squares resize, round knob rotates, Delete removes\n                 Text: click to type, Esc or click away to finish   Eraser: sweep to delete whole items\n                 Brush: [ smaller, ] bigger, Option+Cmd-drag left/right to resize\n                 Space + drag: pan   pinch or wheel: zoom   Cmd+Z: undo   Cmd+0: reset zoom",
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_gray(120),
+            );
+
+            // Show the calculator panel (it renders as a floating window).
+            if let Some(insert_text) = self.calculator.show(ui.ctx(), viewport) {
+                // Insert the result as a text box at the center of the viewport.
+                let center = self.camera.screen_to_world(viewport.center(), viewport);
+                let text_box = crate::text::TextBox::new(center);
+                self.history.record(self.doc.clone());
+                self.doc.items.push(std::sync::Arc::new(crate::document::Item::Text(crate::text::TextBox {
+                    pos: text_box.pos,
+                    width: text_box.width,
+                    text: insert_text,
+                    font_size: text_box.font_size,
+                    color: self.settings.primary_color,
+                    id: Uuid::new_v4(),
+                })));
+            }
+        });
+
+        // Auto-save the current page periodically.
+        self.maybe_auto_save();
+        self.maybe_save_settings();
+    }
+
+    /// Background color for the canvas.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+}

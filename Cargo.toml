@@ -1,0 +1,55 @@
+[package]
+name = "emerald-note"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/main.rs"
+
+[dependencies]
+# egui is the UI library; eframe is the small "wrapper" that opens a real
+# macOS window and draws egui into it. We pin exact versions so the project
+# keeps compiling the same way in the future.
+# The "serde" feature enables serialization of egui types (Pos2, Vec2, Rect, Color32, etc.)
+eframe = { version = "0.37.0", features = ["serde"] }
+
+# Serialization: serde for the trait, serde_json for reading/writing JSON files.
+serde = { version = "1.0.215", features = ["derive"] }
+serde_json = "1.0.133"
+
+# Unique IDs for folders and pages.
+uuid = { version = "1.11.0", features = ["v4", "serde"] }
+
+# Finding the home directory (~).
+dirs = "6.0.0"
+
+# Image loading (PNG, JPEG, etc.)
+image = { version = "0.25.0", features = ["png", "jpeg", "gif", "bmp", "webp"] }
+
+# Clipboard access (cross-platform).
+arboard = "3.7.0"
+
+# Foundation types for macOS (MainThreadMarker, etc.)
+objc2-foundation = { version = "0.3.2", default-features = true }
+
+
+
+# Reading pen pressure and tilt needs two small macOS-only libraries:
+# objc2-app-kit (safe Rust access to AppKit, the macOS UI framework) and
+# block2 (lets Rust functions be passed to Objective-C APIs as "blocks").
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSEvent",
+    "block2",
+] }
+
+# While we develop, Cargo compiles in "debug" mode, which is fast to build but
+# slow to run. A drawing app needs smooth frames, so we tell Cargo to optimise
+# our code a little and all the libraries fully.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

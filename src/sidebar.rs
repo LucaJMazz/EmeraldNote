@@ -1,0 +1,756 @@
+//! Sidebar: folders and pages on the left, with page customization on the right.
+//!
+//! The sidebar shows a tree: folders (subjects) containing pages. You can create,
+//! rename, delete folders and pages. Clicking a page loads it. The bottom of the
+//! sidebar has page settings (paper type, spacing, colors) that apply to the
+//! currently loaded page.
+
+use std::collections::HashSet;
+
+use eframe::egui::{self, Color32, Context, Id, RichText, ScrollArea, TextEdit, Ui, Vec2};
+
+use crate::paper::{Paper, PaperKind};
+use crate::settings::{Action, Settings};
+use crate::storage::{list_folders, list_pages};
+
+/// Messages the sidebar can send to the main app.
+#[derive(Clone, PartialEq)]
+#[allow(dead_code)]
+pub enum SidebarAction {
+    /// Load a specific page.
+    LoadPage { folder_id: String, page_id: String },
+    /// Create a new page in a folder.
+    NewPage { folder_id: String },
+    /// Delete a page.
+    DeletePage { folder_id: String, page_id: String },
+    /// Rename a page.
+    RenamePage {
+        folder_id: String,
+        page_id: String,
+        new_title: String,
+    },
+    /// Create a new folder.
+    NewFolder {
+        name: String,
+        default_paper: Option<Paper>,
+    },
+    /// Delete a folder.
+    DeleteFolder { folder_id: String },
+    /// Rename a folder.
+    RenameFolder { folder_id: String, new_name: String },
+    /// Update the current page's paper settings.
+    UpdatePaper(Paper),
+    /// Update a folder's default paper.
+    UpdateFolderDefaultPaper { folder_id: String, paper: Paper },
+    /// Request to show the "new folder" dialog.
+    ShowNewFolderDialog,
+    /// Request to show the "new page" dialog.
+    ShowNewPageDialog { folder_id: String },
+    /// Request to show the settings dialog.
+    ShowSettingsDialog,
+    /// Update a shortcut for an action.
+    UpdateShortcut {
+        action: Action,
+        shortcut: Option<crate::settings::Shortcut>,
+    },
+    /// Reset all shortcuts to defaults.
+    ResetAllShortcuts,
+}
+
+/// What we're renaming (if any).
+#[derive(Clone, PartialEq)]
+pub enum RenameTarget {
+    Folder(String),       // folder_id
+    Page(String, String), // folder_id, page_id
+}
+
+/// A folder with its pages, for UI display.
+#[derive(Clone)]
+pub struct FolderUi {
+    pub meta: crate::storage::FolderMeta,
+    pub pages: Vec<crate::storage::PageMeta>,
+    pub expanded: bool,
+}
+
+/// State for the sidebar UI.
+pub struct SidebarState {
+    /// All folders loaded from disk.
+    pub folders: Vec<FolderUi>,
+    /// Currently selected page (folder_id, page_id).
+    pub selected_page: Option<(String, String)>,
+    /// Currently expanded folder IDs.
+    pub expanded_folders: HashSet<String>,
+    /// Paper settings for the currently loaded page.
+    pub current_paper: Paper,
+    /// The folder ID of the currently loaded page (for saving paper changes).
+    pub current_folder_id: Option<String>,
+    /// The page ID of the currently loaded page.
+    pub current_page_id: Option<String>,
+    /// The title of the currently loaded page.
+    pub current_page_title: String,
+    /// Dialog state: showing "new folder" dialog?
+    pub show_new_folder_dialog: bool,
+    /// Dialog state: showing "new page" dialog for a folder?
+    pub show_new_page_dialog: Option<String>,
+    /// Dialog state: showing settings dialog?
+    pub show_settings_dialog: bool,
+    /// The action whose shortcut is being edited (if any).
+    pub editing_shortcut: Option<Action>,
+    /// Text buffer for new folder name.
+    pub new_folder_name: String,
+    /// Text buffer for new page title.
+    pub new_page_title: String,
+    /// Text buffer for rename.
+    pub rename_buffer: String,
+    /// What we're renaming (if any).
+    pub renaming: Option<RenameTarget>,
+    /// Auto-save timer for the current page.
+    pub last_auto_save: std::time::Instant,
+    /// Whether there are unsaved changes on the current page.
+    pub dirty: bool,
+}
+
+impl Default for SidebarState {
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            selected_page: None,
+            expanded_folders: HashSet::new(),
+            current_paper: Paper::default(),
+            current_folder_id: None,
+            current_page_id: None,
+            current_page_title: "Untitled".to_string(),
+            show_new_folder_dialog: false,
+            show_new_page_dialog: None,
+            show_settings_dialog: false,
+            editing_shortcut: None,
+            new_folder_name: String::new(),
+            new_page_title: String::new(),
+            rename_buffer: String::new(),
+            renaming: None,
+            last_auto_save: std::time::Instant::now(),
+            dirty: false,
+        }
+    }
+}
+
+impl SidebarState {
+    /// Reload folders and pages from disk.
+    pub fn refresh(&mut self) {
+        self.folders = list_folders()
+            .into_iter()
+            .map(|meta| {
+                let expanded = self.expanded_folders.contains(&meta.id);
+                let pages = list_pages(&meta.id);
+                FolderUi {
+                    meta,
+                    pages,
+                    expanded,
+                }
+            })
+            .collect();
+    }
+
+    /// Show the sidebar UI. Returns any action the app should take.
+    pub fn ui(&mut self, ui: &mut Ui, ctx: &Context, settings: &Settings) -> Option<SidebarAction> {
+        let mut action = None;
+
+        // Left panel: folders and pages.
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.heading(
+                RichText::new("Folders")
+                    .size(14.0)
+                    .color(Color32::from_gray(180)),
+            );
+            ui.add_space(4.0);
+
+            // "New folder" button.
+            if ui.button("+ New Folder").clicked() {
+                self.show_new_folder_dialog = true;
+                self.new_folder_name = String::new();
+            }
+            ui.add_space(8.0);
+
+            // We need to handle the folder list without borrowing self mutably
+            // while also mutating individual folders. We'll collect the indices
+            // of folders that need expansion changes, then apply them after.
+            let mut expand_changes = Vec::new();
+            let mut rename_requests = Vec::new();
+            let mut action_from_loop = None;
+
+            for i in 0..self.folders.len() {
+                let folder_id = self.folders[i].meta.id.clone();
+                let is_selected = self
+                    .selected_page
+                    .as_ref()
+                    .map(|(f, _)| f == &folder_id)
+                    .unwrap_or(false);
+                let expanded = self.folders[i].expanded;
+
+                // Folder header with expand/collapse.
+                let _header_response = ui.horizontal(|ui| {
+                    let toggle_text = if expanded { "▼" } else { "▶" };
+                    if ui.small_button(toggle_text).clicked() {
+                        expand_changes.push((i, !expanded));
+                    }
+
+                    let name_response =
+                        ui.selectable_label(is_selected, &self.folders[i].meta.name);
+
+                    // Context menu on the folder name.
+                    name_response.context_menu(|ui| {
+                        if ui.button("Rename").clicked() {
+                            rename_requests.push(RenameTarget::Folder(folder_id.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Delete").clicked() {
+                            action_from_loop = Some(SidebarAction::DeleteFolder {
+                                folder_id: folder_id.clone(),
+                            });
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Set as default paper").clicked() {
+                            action_from_loop = Some(SidebarAction::UpdateFolderDefaultPaper {
+                                folder_id: folder_id.clone(),
+                                paper: self.current_paper.clone(),
+                            });
+                            ui.close();
+                        }
+                    });
+
+                    // Double-click to rename.
+                    if name_response.double_clicked() {
+                        rename_requests.push(RenameTarget::Folder(folder_id.clone()));
+                    }
+                });
+
+                // Pages inside the folder.
+                if expanded {
+                    ui.indent("folder_pages", |ui| {
+                        for page in &self.folders[i].pages {
+                            let is_this_page = self
+                                .selected_page
+                                .as_ref()
+                                .map(|(f, p)| f == &folder_id && p == &page.id)
+                                .unwrap_or(false);
+
+                            let _page_response = ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                let page_label = if page.title.is_empty() {
+                                    "Untitled"
+                                } else {
+                                    &page.title
+                                };
+                                let response = ui.selectable_label(is_this_page, page_label);
+
+                                // Context menu on the page name.
+                                response.context_menu(|ui| {
+                                    if ui.button("Rename").clicked() {
+                                        rename_requests.push(RenameTarget::Page(
+                                            folder_id.clone(),
+                                            page.id.clone(),
+                                        ));
+                                        ui.close();
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        action_from_loop = Some(SidebarAction::DeletePage {
+                                            folder_id: folder_id.clone(),
+                                            page_id: page.id.clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                });
+
+                                // Double-click to load.
+                                if response.double_clicked() && !is_this_page {
+                                    action_from_loop = Some(SidebarAction::LoadPage {
+                                        folder_id: folder_id.clone(),
+                                        page_id: page.id.clone(),
+                                    });
+                                }
+                            });
+                        }
+
+                        // "New page" button at bottom of folder.
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            if ui.small_button("+ New Page").clicked() {
+                                action_from_loop = Some(SidebarAction::ShowNewPageDialog {
+                                    folder_id: folder_id.clone(),
+                                });
+                            }
+                        });
+                    });
+                }
+            }
+
+            // Apply expand changes.
+            for (i, expanded) in expand_changes {
+                if i < self.folders.len() {
+                    self.folders[i].expanded = expanded;
+                    let folder_id = self.folders[i].meta.id.clone();
+                    if expanded {
+                        self.expanded_folders.insert(folder_id);
+                    } else {
+                        self.expanded_folders.remove(&folder_id);
+                    }
+                }
+            }
+
+            // Apply rename requests (only one at a time).
+            if let Some(target) = rename_requests.first() {
+                self.start_rename(target.clone());
+            }
+
+            // Return action from loop if any.
+            if let Some(a) = action_from_loop {
+                action = Some(a);
+            }
+
+            ui.add_space(16.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            // Page settings for the current page.
+            if self.current_page_id.is_some() {
+                ui.heading(
+                    RichText::new("Page Settings")
+                        .size(14.0)
+                        .color(Color32::from_gray(180)),
+                );
+                ui.add_space(4.0);
+
+                // Paper type dropdown.
+                ui.label("Paper type");
+                egui::ComboBox::from_id_salt("sidebar_paper_kind")
+                    .selected_text(self.current_paper.kind.label())
+                    .show_ui(ui, |ui| {
+                        for kind in PaperKind::ALL {
+                            if ui
+                                .selectable_value(&mut self.current_paper.kind, kind, kind.label())
+                                .clicked()
+                            {
+                                self.dirty = true;
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+
+                // Line spacing slider.
+                ui.label("Line spacing");
+                let mut spacing = self.current_paper.spacing;
+                if ui
+                    .add(egui::Slider::new(&mut spacing, 16.0..=64.0))
+                    .changed()
+                {
+                    self.current_paper.spacing = spacing;
+                    self.dirty = true;
+                }
+                ui.add_space(4.0);
+
+                // Line color picker.
+                ui.label("Line color");
+                let mut line_color = self.current_paper.line_color;
+                egui::color_picker::color_edit_button_srgba(
+                    ui,
+                    &mut line_color,
+                    egui::color_picker::Alpha::Opaque,
+                );
+                if line_color != self.current_paper.line_color {
+                    self.current_paper.line_color = line_color;
+                    self.dirty = true;
+                }
+                ui.add_space(4.0);
+
+                // Background color picker.
+                ui.label("Background color");
+                let mut bg_color = self.current_paper.background;
+                egui::color_picker::color_edit_button_srgba(
+                    ui,
+                    &mut bg_color,
+                    egui::color_picker::Alpha::Opaque,
+                );
+                if bg_color != self.current_paper.background {
+                    self.current_paper.background = bg_color;
+                    self.dirty = true;
+                }
+
+                // Apply to folder default button.
+                ui.add_space(8.0);
+                if let Some(folder_id) = &self.current_folder_id {
+                    if ui.button("Set as folder default").clicked() {
+                        action = Some(SidebarAction::UpdateFolderDefaultPaper {
+                            folder_id: folder_id.clone(),
+                            paper: self.current_paper.clone(),
+                        });
+                    }
+                }
+            }
+
+            // Settings section.
+            ui.add_space(16.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading(
+                RichText::new("Settings")
+                    .size(14.0)
+                    .color(Color32::from_gray(180)),
+            );
+            ui.add_space(4.0);
+
+            if ui.button("Keyboard Shortcuts").clicked() {
+                action = Some(SidebarAction::ShowSettingsDialog);
+            }
+            ui.add_space(4.0);
+
+            if ui.button("Reset All Shortcuts").clicked() {
+                action = Some(SidebarAction::ResetAllShortcuts);
+            }
+        });
+
+        // Dialogs (render on top).
+        if self.show_new_folder_dialog {
+            if let Some(a) = self.new_folder_dialog(ctx) {
+                action = Some(a);
+            }
+        }
+        if let Some(folder_id) = &self.show_new_page_dialog.clone() {
+            if let Some(a) = self.new_page_dialog(ctx, folder_id) {
+                action = Some(a);
+            }
+        }
+        if let Some(target) = &self.renaming.clone() {
+            if let Some(a) = self.rename_dialog(ctx, target) {
+                action = Some(a);
+            }
+        }
+        if self.show_settings_dialog {
+            if let Some(a) = self.settings_dialog(ctx, settings) {
+                action = Some(a);
+            }
+        }
+
+        action
+    }
+
+    fn start_rename(&mut self, target: RenameTarget) {
+        self.rename_buffer = match &target {
+            RenameTarget::Folder(id) => self
+                .folders
+                .iter()
+                .find(|f| &f.meta.id == id)
+                .map(|f| f.meta.name.clone())
+                .unwrap_or_default(),
+            RenameTarget::Page(fid, pid) => self
+                .folders
+                .iter()
+                .find(|f| &f.meta.id == fid)
+                .and_then(|f| f.pages.iter().find(|p| &p.id == pid))
+                .map(|p| p.title.clone())
+                .unwrap_or_default(),
+        };
+        self.renaming = Some(target);
+    }
+
+    fn rename_dialog(&mut self, ctx: &Context, target: &RenameTarget) -> Option<SidebarAction> {
+        let mut action = None;
+        let mut close = false;
+
+        egui::Window::new("Rename")
+            .id(Id::unique("rename_dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.add_space(8.0);
+                ui.label(match target {
+                    RenameTarget::Folder(_) => "Folder name:",
+                    RenameTarget::Page(_, _) => "Page title:",
+                });
+                let response =
+                    ui.add(TextEdit::singleline(&mut self.rename_buffer).desired_width(200.0));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked()
+                        || response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        match target {
+                            RenameTarget::Folder(folder_id) => {
+                                action = Some(SidebarAction::RenameFolder {
+                                    folder_id: folder_id.clone(),
+                                    new_name: self.rename_buffer.clone(),
+                                });
+                            }
+                            RenameTarget::Page(folder_id, page_id) => {
+                                action = Some(SidebarAction::RenamePage {
+                                    folder_id: folder_id.clone(),
+                                    page_id: page_id.clone(),
+                                    new_title: self.rename_buffer.clone(),
+                                });
+                            }
+                        }
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+                ui.add_space(8.0);
+            });
+
+        if close {
+            self.renaming = None;
+        }
+
+        action
+    }
+
+    fn new_folder_dialog(&mut self, ctx: &Context) -> Option<SidebarAction> {
+        let mut action = None;
+        let mut close = false;
+
+        egui::Window::new("New Folder")
+            .id(Id::unique("new_folder_dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.add_space(8.0);
+                ui.label("Folder name (subject):");
+                let response =
+                    ui.add(TextEdit::singleline(&mut self.new_folder_name).desired_width(200.0));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Create").clicked()
+                        || response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        if !self.new_folder_name.trim().is_empty() {
+                            action = Some(SidebarAction::NewFolder {
+                                name: self.new_folder_name.trim().to_string(),
+                                default_paper: None,
+                            });
+                        }
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+                ui.add_space(8.0);
+            });
+
+        if close {
+            self.show_new_folder_dialog = false;
+        }
+
+        action
+    }
+
+    fn new_page_dialog(&mut self, ctx: &Context, folder_id: &str) -> Option<SidebarAction> {
+        let mut action = None;
+        let mut close = false;
+
+        egui::Window::new("New Page")
+            .id(Id::unique("new_page_dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.add_space(8.0);
+                ui.label("Page title:");
+                let response =
+                    ui.add(TextEdit::singleline(&mut self.new_page_title).desired_width(200.0));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Create").clicked()
+                        || response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        // The title is handled in the app after creation
+                        action = Some(SidebarAction::NewPage {
+                            folder_id: folder_id.to_string(),
+                        });
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+                ui.add_space(8.0);
+            });
+
+        if close {
+            self.show_new_page_dialog = None;
+        }
+
+        action
+    }
+
+    /// Settings dialog with keyboard shortcut editor.
+    fn settings_dialog(&mut self, ctx: &Context, settings: &Settings) -> Option<SidebarAction> {
+        let mut action = None;
+        let mut close = false;
+
+        egui::Window::new("Settings")
+            .id(Id::unique("settings_dialog"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(500.0)
+            .default_height(600.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.add_space(8.0);
+                ui.heading("Keyboard Shortcuts");
+                ui.add_space(4.0);
+                ui.label("Click a shortcut to change it. Press Escape to clear.");
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // Tool shortcuts
+                    ui.strong("Tools");
+                    ui.add_space(4.0);
+                    for act in [
+                        Action::ToolPen,
+                        Action::ToolSelect,
+                        Action::ToolText,
+                        Action::ToolEraser,
+                    ] {
+                        self.shortcut_row(ui, act, &mut action, settings);
+                    }
+
+                    ui.add_space(12.0);
+                    // Brush shortcuts
+                    ui.strong("Brush");
+                    ui.add_space(4.0);
+                    for act in [Action::BrushSmaller, Action::BrushBigger] {
+                        self.shortcut_row(ui, act, &mut action, settings);
+                    }
+
+                    ui.add_space(12.0);
+                    // Shape shortcuts
+                    ui.strong("Shapes");
+                    ui.add_space(4.0);
+                    for act in [
+                        Action::ShapeLine,
+                        Action::ShapeDashedLine,
+                        Action::ShapeDottedLine,
+                        Action::ShapeArrow,
+                        Action::ShapeDoubleArrow,
+                        Action::ShapeRectangle,
+                        Action::ShapeEllipse,
+                        Action::ShapeAxes,
+                    ] {
+                        self.shortcut_row(ui, act, &mut action, settings);
+                    }
+
+                    ui.add_space(12.0);
+                    // Other shortcuts
+                    ui.strong("Other");
+                    ui.add_space(4.0);
+                    for act in [
+                        Action::Calculator,
+                        Action::Undo,
+                        Action::Redo,
+                        Action::ResetZoom,
+                        Action::Delete,
+                        Action::Pan,
+                        Action::Zoom,
+                    ] {
+                        self.shortcut_row(ui, act, &mut action, settings);
+                    }
+                });
+
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Reset All to Defaults").clicked() {
+                        action = Some(SidebarAction::ResetAllShortcuts);
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                ui.add_space(8.0);
+            });
+
+        if close {
+            self.show_settings_dialog = false;
+            self.editing_shortcut = None;
+        }
+
+        action
+    }
+
+    /// Render one row in the shortcut editor.
+    fn shortcut_row(
+        &mut self,
+        ui: &mut Ui,
+        action: Action,
+        action_out: &mut Option<SidebarAction>,
+        settings: &Settings,
+    ) {
+        // Show the effective shortcut (custom or default).
+        let current = settings
+            .get_shortcut(action)
+            .or_else(|| action.default_shortcut());
+        let display = current
+            .map(|s| s.display())
+            .unwrap_or_else(|| "unset".to_string());
+        let is_custom = settings.get_shortcut(action).is_some();
+
+        ui.horizontal(|ui| {
+            ui.label(action.label());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Button to reset to default (only shown if custom shortcut exists).
+                if is_custom {
+                    if ui
+                        .small_button("↺")
+                        .on_hover_text("Reset to default")
+                        .clicked()
+                    {
+                        *action_out = Some(SidebarAction::UpdateShortcut {
+                            action,
+                            shortcut: action.default_shortcut(),
+                        });
+                    }
+                }
+
+                // Button to clear shortcut (always available).
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Clear shortcut (uses default)")
+                    .clicked()
+                {
+                    *action_out = Some(SidebarAction::UpdateShortcut {
+                        action,
+                        shortcut: None,
+                    });
+                }
+
+                // Button showing current shortcut; click to edit.
+                let btn = ui.button(display);
+                if btn.clicked() {
+                    self.editing_shortcut = Some(action);
+                }
+                if btn.secondary_clicked() {
+                    *action_out = Some(SidebarAction::UpdateShortcut {
+                        action,
+                        shortcut: None,
+                    });
+                }
+            });
+        });
+
+        // If we're editing this shortcut, show a hint.
+        if self.editing_shortcut == Some(action) {
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.weak("Press the new key combination... (Escape to cancel)");
+            });
+            ui.add_space(4.0);
+        }
+    }
+}
