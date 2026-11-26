@@ -140,6 +140,7 @@ pub enum Action {
     ToolSelect,
     ToolText,
     ToolEraser,
+    ToolLasso,
     // Brush
     BrushSmaller,
     BrushBigger,
@@ -166,11 +167,12 @@ pub enum Action {
 
 impl Action {
     /// All actions, in a logical order for the settings UI.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::ToolPen,
         Self::ToolSelect,
         Self::ToolText,
         Self::ToolEraser,
+        Self::ToolLasso,
         Self::BrushSmaller,
         Self::BrushBigger,
         Self::ShapeLine,
@@ -199,6 +201,7 @@ impl Action {
             Self::ToolSelect => "Select tool",
             Self::ToolText => "Text tool",
             Self::ToolEraser => "Eraser tool",
+            Self::ToolLasso => "Lasso tool",
             Self::BrushSmaller => "Brush size down",
             Self::BrushBigger => "Brush size up",
             Self::ShapeLine => "Line shape",
@@ -228,6 +231,7 @@ impl Action {
             Self::ToolSelect => Some(Shortcut::new("V", false, false, false, false)), // V
             Self::ToolText => Some(Shortcut::new("T", false, false, false, true)), // Cmd+T
             Self::ToolEraser => Some(Shortcut::new("E", false, false, false, true)), // Cmd+E
+            Self::ToolLasso => Some(Shortcut::new("L", false, false, false, true)), // Cmd+L
             Self::BrushSmaller => Some(Shortcut::new("[", false, false, false, false)), // [
             Self::BrushBigger => Some(Shortcut::new("]", false, false, false, false)), // ]
             Self::ShapeLine => Some(Shortcut::new("1", false, false, false, true)), // Cmd+1
@@ -260,6 +264,7 @@ impl Action {
             Self::ToolSelect => Some(Tool::Select),
             Self::ToolText => Some(Tool::Text),
             Self::ToolEraser => Some(Tool::Eraser),
+            Self::ToolLasso => Some(Tool::Lasso),
             Self::ShapeLine => Some(Tool::Shape(ShapeKind::Line)),
             Self::ShapeDashedLine => Some(Tool::Shape(ShapeKind::DashedLine)),
             Self::ShapeDottedLine => Some(Tool::Shape(ShapeKind::DottedLine)),
