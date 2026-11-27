@@ -55,6 +55,15 @@ pub enum SidebarAction {
     },
     /// Reset all shortcuts to defaults.
     ResetAllShortcuts,
+    /// Open the colour picker for a specific target (page colour or line colour).
+    OpenColorPicker { target: ColorPickerTarget },
+}
+
+/// Which colour the colour picker should edit when opened from sidebar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ColorPickerTarget {
+    PageColour,
+    LineColour,
 }
 
 /// What we're renaming (if any).
@@ -333,7 +342,7 @@ impl SidebarState {
                                 .selectable_value(&mut self.current_paper.kind, kind, kind.label())
                                 .clicked()
                             {
-                                self.dirty = true;
+                                action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
                             }
                         }
                     });
@@ -347,36 +356,52 @@ impl SidebarState {
                     .changed()
                 {
                     self.current_paper.spacing = spacing;
-                    self.dirty = true;
+                    action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
                 }
                 ui.add_space(4.0);
 
                 // Line color picker.
                 ui.label("Line color");
-                let mut line_color = self.current_paper.line_color;
-                egui::color_picker::color_edit_button_srgba(
-                    ui,
-                    &mut line_color,
-                    egui::color_picker::Alpha::Opaque,
+                let line_rect = ui.allocate_response(
+                    egui::vec2(24.0, 24.0),
+                    egui::Sense::click(),
+                ).rect;
+                ui.painter().rect_filled(line_rect, 3.0, self.current_paper.line_color);
+                ui.painter().rect_stroke(
+                    line_rect,
+                    3.0,
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(100)),
+                    egui::StrokeKind::Middle,
                 );
-                if line_color != self.current_paper.line_color {
-                    self.current_paper.line_color = line_color;
-                    self.dirty = true;
+                if ui.interact(line_rect, ui.id().with("line_color_box"), egui::Sense::click()).clicked() {
+                    action = Some(SidebarAction::OpenColorPicker { target: ColorPickerTarget::LineColour });
                 }
                 ui.add_space(4.0);
 
                 // Background color picker.
                 ui.label("Background color");
-                let mut bg_color = self.current_paper.background;
-                egui::color_picker::color_edit_button_srgba(
-                    ui,
-                    &mut bg_color,
-                    egui::color_picker::Alpha::Opaque,
+                let bg_rect = ui.allocate_response(
+                    egui::vec2(24.0, 24.0),
+                    egui::Sense::click(),
+                ).rect;
+                ui.painter().rect_filled(bg_rect, 3.0, self.current_paper.background);
+                ui.painter().rect_stroke(
+                    bg_rect,
+                    3.0,
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(100)),
+                    egui::StrokeKind::Middle,
                 );
-                if bg_color != self.current_paper.background {
-                    self.current_paper.background = bg_color;
-                    self.dirty = true;
+                if ui.interact(bg_rect, ui.id().with("bg_color_box"), egui::Sense::click()).clicked() {
+                    action = Some(SidebarAction::OpenColorPicker { target: ColorPickerTarget::PageColour });
                 }
+
+                // Reset to default button.
+                ui.add_space(8.0);
+                if ui.button("Reset to default").clicked() {
+                    self.current_paper = Paper::default();
+                    action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
+                }
+                ui.add_space(4.0);
 
                 // Apply to folder default button.
                 ui.add_space(8.0);

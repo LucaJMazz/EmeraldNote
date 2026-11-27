@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, CursorIcon, Key, MouseWheelSource, MouseWheelUnit, Panel, PointerButton, Pos2, Rect, Vec2,
+    self, Color32, CursorIcon, Key, MouseWheelSource, MouseWheelUnit, Panel, PointerButton, Pos2, Rect, Vec2,
 };
 
 use crate::calculator::Calculator;
@@ -97,6 +97,15 @@ pub enum Tool {
     /// One of the nine shape tools. The kind is remembered inside the tool so
     /// the toolbar button can stay highlighted while you draw.
     Shape(ShapeKind),
+}
+
+/// Which colour the colour picker is currently editing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ColorPickerTarget {
+    Primary,
+    Secondary,
+    PageColour,
+    LineColour,
 }
 
 /// Where a stroke came from: Pen (tablet) or Mouse/trackpad.
@@ -301,6 +310,10 @@ pub struct EmeraldNote {
     color_picker_hex: String,
     /// Whether the hex input box has keyboard focus.
     color_picker_hex_focus: bool,
+    /// Which colour the colour picker is currently editing.
+    color_picker_target: ColorPickerTarget,
+    /// Snapshot of the page/line colour when picker opened (for Cancel/Escape).
+    color_picker_snapshot: Option<egui::Color32>,
 }
 
 /// Context menu state for right-clicking anywhere on the canvas.
@@ -466,6 +479,8 @@ impl EmeraldNote {
             color_picker_brightness: 1.0,
             color_picker_hex: String::new(),
             color_picker_hex_focus: false,
+            color_picker_target: ColorPickerTarget::Primary,
+            color_picker_snapshot: None,
         }
     }
 
@@ -588,20 +603,6 @@ impl EmeraldNote {
                 }
 
                 ui.separator();
-                ui.label("Paper");
-                egui::ComboBox::from_id_salt("paper_kind")
-                    .selected_text(self.paper.kind.label())
-                    .show_ui(ui, |ui| {
-                        for kind in PaperKind::ALL {
-                            ui.selectable_value(&mut self.paper.kind, kind, kind.label());
-                        }
-                    });
-
-                ui.separator();
-                ui.label("Line spacing");
-                ui.add(egui::Slider::new(&mut self.paper.spacing, 16.0..=64.0));
-
-                ui.separator();
                 if ui.button("-").on_hover_text("Zoom out").clicked() {
                     self.camera.zoom_center(1.0 / 1.25);
                 }
@@ -711,7 +712,6 @@ impl EmeraldNote {
         }
     }
 
-    /// Color picker panel (Photoshop-style).
     fn color_picker_panel(&mut self, ctx: &egui::Context) {
         if !self.color_picker_open {
             return;
@@ -745,7 +745,13 @@ impl EmeraldNote {
                 // Close button sets open = false
                 ui.set_min_width(300.0);
 
-                let color = self.settings.current_color();
+                // Get the current color based on target
+                let current_color = match self.color_picker_target {
+                    ColorPickerTarget::Primary => self.settings.primary_color,
+                    ColorPickerTarget::Secondary => self.settings.secondary_color,
+                    ColorPickerTarget::PageColour => self.paper.background,
+                    ColorPickerTarget::LineColour => self.paper.line_color,
+                };
 
                 // Current vs new color preview
                 let new_color = Self::hsv_to_rgb(
@@ -766,7 +772,7 @@ impl EmeraldNote {
                             egui::vec2(60.0, 60.0),
                             egui::Sense::hover(),
                         ).rect;
-                        ui.painter().rect_filled(rect, 3.0, color);
+                        ui.painter().rect_filled(rect, 3.0, current_color);
                         ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, egui::Color32::from_gray(100)), egui::StrokeKind::Middle);
                     });
                     ui.vertical(|ui| {
@@ -848,15 +854,22 @@ impl EmeraldNote {
                         self.color_picker_saturation = (local.x / 200.0).clamp(0.0, 1.0);
                         self.color_picker_brightness = (1.0 - local.y / 200.0).clamp(0.0, 1.0);
                         changed = true;
+                        // Live apply to target
                         let rgb = Self::hsv_to_rgb(
                             self.color_picker_hue / 360.0,
                             self.color_picker_saturation,
                             self.color_picker_brightness,
                         );
-                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                        let live_color = egui::Color32::from_rgb(
+                            (rgb.0 * 255.0) as u8,
+                            (rgb.1 * 255.0) as u8,
+                            (rgb.2 * 255.0) as u8,
+                        );
+                        self.apply_live_color(live_color);
+                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) target={:?}",
                             self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
                             (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
-                            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                            self.color_picker_target
                         );
                     }
                 }
@@ -913,15 +926,22 @@ impl EmeraldNote {
                     if let Some(pos) = hue_response.interact_pointer_pos() {
                         self.color_picker_hue = ((pos.x - hue_rect.min.x) / 200.0).clamp(0.0, 1.0) * 360.0;
                         changed = true;
+                        // Live apply to target
                         let rgb = Self::hsv_to_rgb(
                             self.color_picker_hue / 360.0,
                             self.color_picker_saturation,
                             self.color_picker_brightness,
                         );
-                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                        let live_color = egui::Color32::from_rgb(
+                            (rgb.0 * 255.0) as u8,
+                            (rgb.1 * 255.0) as u8,
+                            (rgb.2 * 255.0) as u8,
+                        );
+                        self.apply_live_color(live_color);
+                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) target={:?}",
                             self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
                             (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
-                            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                            self.color_picker_target
                         );
                     }
                 }
@@ -967,16 +987,23 @@ impl EmeraldNote {
                             self.color_picker_saturation = s;
                             self.color_picker_brightness = v;
                             changed = true;
+                            // Live apply to target on commit
                             if commit {
                                 let rgb = Self::hsv_to_rgb(
                                     self.color_picker_hue / 360.0,
                                     self.color_picker_saturation,
                                     self.color_picker_brightness,
                                 );
-                                println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                                let live_color = egui::Color32::from_rgb(
+                                    (rgb.0 * 255.0) as u8,
+                                    (rgb.1 * 255.0) as u8,
+                                    (rgb.2 * 255.0) as u8,
+                                );
+                                self.apply_live_color(live_color);
+                                println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) target={:?}",
                                     self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
                                     (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
-                                    if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                                    self.color_picker_target
                                 );
                             }
                         }
@@ -999,12 +1026,24 @@ impl EmeraldNote {
                     }
                     if ui.button("OK").clicked() {
                         self.disarm_eyedropper();
-                        self.apply_color_picker_color(new_color32);
+                        self.apply_color_picker_color_to_target(new_color32);
                         self.color_picker_open = false;
+                        self.color_picker_snapshot = None;
+                        self.color_picker_target = if self.settings.selected_color_index == 0 { ColorPickerTarget::Primary } else { ColorPickerTarget::Secondary };
+                        self.color_picker_hex_focus = false;
+                        self.sidebar.current_paper = self.paper.clone();
                     }
                     if ui.button("Cancel").clicked() {
                         self.disarm_eyedropper();
+                        // Restore snapshot
+                        if let Some(snapshot) = self.color_picker_snapshot {
+                            self.apply_live_color(snapshot);
+                        }
                         self.color_picker_open = false;
+                        self.color_picker_snapshot = None;
+                        self.color_picker_target = if self.settings.selected_color_index == 0 { ColorPickerTarget::Primary } else { ColorPickerTarget::Secondary };
+                        self.color_picker_hex_focus = false;
+                        self.sidebar.current_paper = self.paper.clone();
                     }
                 });
 
@@ -1032,7 +1071,15 @@ impl EmeraldNote {
                 if self.eyedropper_armed {
                     self.disarm_eyedropper();
                 } else {
+                    // Restore snapshot on Escape
+                    if let Some(snapshot) = self.color_picker_snapshot {
+                        self.apply_live_color(snapshot);
+                    }
                     self.color_picker_open = false;
+                    self.color_picker_snapshot = None;
+                    self.color_picker_target = if self.settings.selected_color_index == 0 { ColorPickerTarget::Primary } else { ColorPickerTarget::Secondary };
+                    self.color_picker_hex_focus = false;
+                    self.sidebar.current_paper = self.paper.clone();
                 }
             }
             });
@@ -1084,6 +1131,14 @@ impl EmeraldNote {
             egui::Color32::from_gray(0),   // Black
         ];
 
+        // Get the current target color for highlight
+        let target_color = match self.color_picker_target {
+            ColorPickerTarget::Primary => self.settings.primary_color,
+            ColorPickerTarget::Secondary => self.settings.secondary_color,
+            ColorPickerTarget::PageColour => self.paper.background,
+            ColorPickerTarget::LineColour => self.paper.line_color,
+        };
+
         // Clone custom swatches to avoid borrow issues
         let custom_swatches = self.settings.custom_swatches.clone();
         let all_swatches: Vec<egui::Color32> = custom_swatches
@@ -1106,7 +1161,7 @@ impl EmeraldNote {
                     ui.painter().rect_stroke(
                         rect,
                         3.0,
-                        if self.settings.current_color() == *color {
+                        if target_color == *color {
                             egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 200, 255))
                         } else {
                             egui::Stroke::new(1.0, egui::Color32::from_gray(100))
@@ -1121,7 +1176,8 @@ impl EmeraldNote {
                         self.color_picker_saturation = s;
                         self.color_picker_brightness = v;
                         self.color_picker_hex = Self::color_to_hex(*color);
-                        self.settings.set_current_color(*color);
+                        // Live apply to target
+                        self.apply_live_color(*color);
                         self.settings.add_recent_color(*color);
                         *changed = true;
                         let rgb = Self::hsv_to_rgb(
@@ -1129,10 +1185,10 @@ impl EmeraldNote {
                             self.color_picker_saturation,
                             self.color_picker_brightness,
                         );
-                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) target={:?}",
                             self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
                             (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
-                            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                            self.color_picker_target
                         );
                     }
                     if response.secondary_clicked() && i < self.settings.custom_swatches.len() {
@@ -1150,8 +1206,14 @@ impl EmeraldNote {
 
         // Add current color button
         ui.add_space(4.0);
+        let target_color = match self.color_picker_target {
+            ColorPickerTarget::Primary => self.settings.primary_color,
+            ColorPickerTarget::Secondary => self.settings.secondary_color,
+            ColorPickerTarget::PageColour => self.paper.background,
+            ColorPickerTarget::LineColour => self.paper.line_color,
+        };
         if ui.button("+ Add current color to swatches").clicked() {
-            self.settings.add_custom_swatch(self.settings.current_color());
+            self.settings.add_custom_swatch(target_color);
             *changed = true;
         }
     }
@@ -1161,6 +1223,14 @@ impl EmeraldNote {
         if self.settings.recent_colors.is_empty() {
             return;
         }
+        // Get the current target color for highlight
+        let target_color = match self.color_picker_target {
+            ColorPickerTarget::Primary => self.settings.primary_color,
+            ColorPickerTarget::Secondary => self.settings.secondary_color,
+            ColorPickerTarget::PageColour => self.paper.background,
+            ColorPickerTarget::LineColour => self.paper.line_color,
+        };
+
         // Clone the colors to avoid borrow issues
         let recent_colors = self.settings.recent_colors.clone();
         egui::Grid::new("recent_colors_grid")
@@ -1176,7 +1246,7 @@ impl EmeraldNote {
                     ui.painter().rect_stroke(
                         rect,
                         3.0,
-                        if self.settings.current_color() == *color {
+                        if target_color == *color {
                             egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 200, 255))
                         } else {
                             egui::Stroke::new(1.0, egui::Color32::from_gray(100))
@@ -1185,17 +1255,25 @@ impl EmeraldNote {
                     );
                     let response = ui.interact(rect, ui.scope_id().with(format!("recent_{}", i)), egui::Sense::click());
                     if response.clicked() {
-                        self.settings.set_current_color(*color);
+                        // Update picker state from the recent color
+                        let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
+                        self.color_picker_hue = h * 360.0;
+                        self.color_picker_saturation = s;
+                        self.color_picker_brightness = v;
+                        self.color_picker_hex = Self::color_to_hex(*color);
+                        // Live apply to target
+                        self.apply_live_color(*color);
+                        self.settings.add_recent_color(*color);
                         *changed = true;
                         let rgb = Self::hsv_to_rgb(
                             self.color_picker_hue / 360.0,
                             self.color_picker_saturation,
                             self.color_picker_brightness,
                         );
-                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) target={:?}",
                             self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
                             (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
-                            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                            self.color_picker_target
                         );
                     }
                     if (i + 1) % 10 == 0 {
@@ -1227,6 +1305,55 @@ impl EmeraldNote {
             self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
             (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
             if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+        );
+    }
+
+    /// Apply the live color to the current target (for live preview while dragging).
+    fn apply_live_color(&mut self, color: egui::Color32) {
+        match self.color_picker_target {
+            ColorPickerTarget::Primary => self.settings.primary_color = color,
+            ColorPickerTarget::Secondary => self.settings.secondary_color = color,
+            ColorPickerTarget::PageColour => self.paper.background = color,
+            ColorPickerTarget::LineColour => self.paper.line_color = color,
+        }
+    }
+
+    /// Apply the color picker color to the current target (for OK button).
+    fn apply_color_picker_color_to_target(&mut self, color: egui::Color32) {
+        // Update picker state
+        let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
+        self.color_picker_hue = h * 360.0;
+        self.color_picker_saturation = s;
+        self.color_picker_brightness = v;
+        self.color_picker_hex = Self::color_to_hex(color);
+        
+        // Apply to target
+        match self.color_picker_target {
+            ColorPickerTarget::Primary => {
+                self.settings.primary_color = color;
+            }
+            ColorPickerTarget::Secondary => {
+                self.settings.secondary_color = color;
+            }
+            ColorPickerTarget::PageColour => {
+                self.paper.background = color;
+            }
+            ColorPickerTarget::LineColour => {
+                self.paper.line_color = color;
+            }
+        }
+        self.settings.add_recent_color(color);
+        self.color_picker_open = false;
+        
+        let rgb = Self::hsv_to_rgb(
+            self.color_picker_hue / 360.0,
+            self.color_picker_saturation,
+            self.color_picker_brightness,
+        );
+        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) target={:?}",
+            self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+            (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+            self.color_picker_target
         );
     }
 
@@ -1281,26 +1408,57 @@ impl EmeraldNote {
         );
     }
 
-    fn swap_colors(&mut self) {
-        std::mem::swap(&mut self.settings.primary_color, &mut self.settings.secondary_color);
-        self.settings_dirty = true;
-        // Update picker state to match the swapped color
-        let color = self.settings.current_color();
+    /// Open the colour picker for a specific target (page colour or line colour from sidebar).
+    fn open_color_picker_for_target(&mut self, target: ColorPickerTarget) {
+        let color = match target {
+            ColorPickerTarget::PageColour => self.paper.background,
+            ColorPickerTarget::LineColour => self.paper.line_color,
+            _ => self.paper.background, // fallback
+        };
         let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
         self.color_picker_hue = h * 360.0;
         self.color_picker_saturation = s;
         self.color_picker_brightness = v;
         self.color_picker_hex = Self::color_to_hex(color);
+        self.color_picker_open = true;
+        self.color_picker_target = target;
+        // Save snapshot for Cancel/Escape
+        self.color_picker_snapshot = Some(color);
         let rgb = Self::hsv_to_rgb(
             self.color_picker_hue / 360.0,
             self.color_picker_saturation,
             self.color_picker_brightness,
         );
-        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) target={:?}",
             self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
             (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
-            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+            self.color_picker_target
         );
+    }
+
+    fn swap_colors(&mut self) {
+        // Only swap for Primary/Secondary targets
+        if matches!(self.color_picker_target, ColorPickerTarget::Primary | ColorPickerTarget::Secondary) {
+            std::mem::swap(&mut self.settings.primary_color, &mut self.settings.secondary_color);
+            self.settings_dirty = true;
+            // Update picker state to match the swapped color
+            let color = self.settings.current_color();
+            let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
+            self.color_picker_hue = h * 360.0;
+            self.color_picker_saturation = s;
+            self.color_picker_brightness = v;
+            self.color_picker_hex = Self::color_to_hex(color);
+            let rgb = Self::hsv_to_rgb(
+                self.color_picker_hue / 360.0,
+                self.color_picker_saturation,
+                self.color_picker_brightness,
+            );
+            println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) target={:?}",
+                self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+                (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+                self.color_picker_target
+            );
+        }
     }
 
     /// Arm the eyedropper: the next canvas click/tap picks a colour.
@@ -1323,16 +1481,18 @@ impl EmeraldNote {
         }
     }
 
-    /// Finish an eyedropper pick: apply the colour to the picker's current slot,
+    /// Finish an eyedropper pick: apply the colour to the picker's current target,
     /// then disarm. If the picker is armed, the colour goes into the picker's
-    /// active slot (primary or secondary). If it's a hold-I pick, ignore shift.
+    /// active target (primary, secondary, page colour, line colour).
+    /// If it's a hold-I pick, shift selects secondary.
     fn finish_eyedropper_pick(&mut self, color: egui::Color32, _shift: bool) {
         if self.eyedropper_armed {
-            // Apply the picked colour to the picker's active slot (primary/secondary)
-            if self.settings.selected_color_index == 0 {
-                self.settings.primary_color = color;
-            } else {
-                self.settings.secondary_color = color;
+            // Apply the picked colour to the picker's active target
+            match self.color_picker_target {
+                ColorPickerTarget::Primary => self.settings.primary_color = color,
+                ColorPickerTarget::Secondary => self.settings.secondary_color = color,
+                ColorPickerTarget::PageColour => self.paper.background = color,
+                ColorPickerTarget::LineColour => self.paper.line_color = color,
             }
             self.settings.add_recent_color(color);
             // Update picker state to match
@@ -1538,9 +1698,9 @@ impl EmeraldNote {
         }
 
         // Bare 'X' key swaps primary and secondary colors.
-        // Only when not typing and no modifiers (Cmd+X is cut).
+        // Only when not typing, no modifiers (Cmd+X is cut), and hex box not focused.
         if input.key_pressed(Key::X) && !input.modifiers.command && !input.modifiers.ctrl {
-            if self.editing.is_none() {
+            if self.editing.is_none() && !self.color_picker_hex_focus {
                 self.swap_colors();
             }
         }
@@ -3507,6 +3667,17 @@ impl EmeraldNote {
                 // Save current page first if we have one.
                 self.save_current_page();
 
+                // Close color picker if open (with Cancel behavior - restore snapshot)
+                if self.color_picker_open {
+                    if let Some(snapshot) = self.color_picker_snapshot {
+                        self.apply_live_color(snapshot);
+                    }
+                    self.color_picker_open = false;
+                    self.color_picker_snapshot = None;
+                    self.color_picker_target = if self.settings.selected_color_index == 0 { ColorPickerTarget::Primary } else { ColorPickerTarget::Secondary };
+                    self.color_picker_hex_focus = false;
+                }
+
                 // Load the new page.
                 if let Some(page_file) = load_page(&folder_id, &page_id) {
                     self.paper = page_file.paper.clone();
@@ -3538,6 +3709,17 @@ impl EmeraldNote {
                 if let Ok(meta) = create_page(&folder_id, title, paper.clone()) {
                     // Save current page first.
                     self.save_current_page();
+
+                    // Close color picker if open (with Cancel behavior - restore snapshot)
+                    if self.color_picker_open {
+                        if let Some(snapshot) = self.color_picker_snapshot {
+                            self.apply_live_color(snapshot);
+                        }
+                        self.color_picker_open = false;
+                        self.color_picker_snapshot = None;
+                        self.color_picker_target = if self.settings.selected_color_index == 0 { ColorPickerTarget::Primary } else { ColorPickerTarget::Secondary };
+                        self.color_picker_hex_focus = false;
+                    }
 
                     // Load the new page.
                     self.paper = paper.clone();
@@ -3656,6 +3838,14 @@ impl EmeraldNote {
             SidebarAction::ResetAllShortcuts => {
                 self.settings.reset_all_shortcuts();
                 let _ = self.settings.save();
+            }
+            SidebarAction::OpenColorPicker { target } => {
+                // Convert sidebar's ColorPickerTarget to app's ColorPickerTarget
+                let app_target = match target {
+                    crate::sidebar::ColorPickerTarget::PageColour => ColorPickerTarget::PageColour,
+                    crate::sidebar::ColorPickerTarget::LineColour => ColorPickerTarget::LineColour,
+                };
+                self.open_color_picker_for_target(app_target);
             }
         }
     }
