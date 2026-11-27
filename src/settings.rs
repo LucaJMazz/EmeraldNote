@@ -167,12 +167,11 @@ pub enum Action {
 
 impl Action {
     /// All actions, in a logical order for the settings UI.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 23] = [
         Self::ToolPen,
         Self::ToolSelect,
         Self::ToolText,
         Self::ToolEraser,
-        Self::ToolLasso,
         Self::BrushSmaller,
         Self::BrushBigger,
         Self::ShapeLine,
@@ -264,7 +263,7 @@ impl Action {
             Self::ToolSelect => Some(Tool::Select),
             Self::ToolText => Some(Tool::Text),
             Self::ToolEraser => Some(Tool::Eraser),
-            Self::ToolLasso => Some(Tool::Lasso),
+            Self::ToolLasso => None, // Removed: Lasso is now part of Select tool
             Self::ShapeLine => Some(Tool::Shape(ShapeKind::Line)),
             Self::ShapeDashedLine => Some(Tool::Shape(ShapeKind::DashedLine)),
             Self::ShapeDottedLine => Some(Tool::Shape(ShapeKind::DottedLine)),

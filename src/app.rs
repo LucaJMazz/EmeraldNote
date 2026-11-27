@@ -32,6 +32,37 @@ use crate::storage::{
 };
 use crate::text::{PADDING, TextBox};
 
+/// Check if a point is inside a polygon using ray casting.
+pub fn point_in_polygon(point: Pos2, polygon: &[Pos2]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut prev = polygon.len() - 1;
+    for curr in 0..polygon.len() {
+        let a = polygon[curr];
+        let b = polygon[prev];
+        if (a.y > point.y) != (b.y > point.y) {
+            let x_intersect = a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if point.x < x_intersect {
+                inside = !inside;
+            }
+        }
+        prev = curr;
+    }
+    inside
+}
+
+/// Sample points along a line segment.
+pub fn sample_segment(a: Pos2, b: Pos2, count: usize) -> Vec<Pos2> {
+    let mut points = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = i as f32 / count as f32;
+        points.push(Pos2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+    }
+    points
+}
+
 /// Colour of the ink. A soft emerald green.
 const INK: egui::Color32 = egui::Color32::from_rgb(90, 220, 170);
 
@@ -60,11 +91,13 @@ pub enum Tool {
     Select,
     Text,
     Eraser,
-    Lasso,
     /// One of the nine shape tools. The kind is remembered inside the tool so
     /// the toolbar button can stay highlighted while you draw.
     Shape(ShapeKind),
 }
+
+/// Where a stroke came from: Pen (tablet) or Mouse/trackpad.
+
 
 /// What the current mouse/pen drag is doing.
 ///
@@ -173,6 +206,8 @@ pub struct EmeraldNote {
     history: History,
     /// The stroke currently under the pen, not yet in the document.
     current: Option<Stroke>,
+    /// The stroke currently being drawn with the mouse, not yet in the document.
+    mouse_stroke: Option<Stroke>,
     /// True if this stroke is being drawn with a real pen (not a mouse).
     /// Decided when the stroke starts, so the line width does not jump.
     using_pen: bool,
@@ -201,6 +236,10 @@ pub struct EmeraldNote {
     lasso_points: Vec<Pos2>,           // World coordinates of the lasso loop
     lasso_using_pen: bool,             // True if using real pen
     lasso_last_sample: Option<Instant>, // Last pen sample time
+    /// Select tool state (for pen input).
+    select_using_pen: bool,            // True if select drag uses real pen
+    select_drag_kind: Option<TransformKind>, // What the select drag means
+    select_start_pointer: Option<Pos2>, // World pos when drag started
     /// Sidebar state: folders, pages, current page settings.
     sidebar: SidebarState,
     /// Current folder ID (for saving).
@@ -364,6 +403,7 @@ impl EmeraldNote {
             doc,
             history: History::new(HISTORY_LIMIT),
             current: None,
+            mouse_stroke: None,
             using_pen: false,
             tool: Tool::Pen,
             show_brush_panel: true,
@@ -380,6 +420,9 @@ impl EmeraldNote {
             lasso_points: Vec::new(),
             lasso_using_pen: false,
             lasso_last_sample: None,
+            select_using_pen: false,
+            select_drag_kind: None,
+            select_start_pointer: None,
             sidebar,
             current_folder_id,
             current_page_id,
@@ -422,7 +465,6 @@ impl EmeraldNote {
                         "Click to type, or click a box to edit it",
                     ),
                     (Tool::Eraser, "Eraser", "Delete whole items"),
-                    (Tool::Lasso, "Lasso", "Loop to select multiple items"),
                 ] {
                     if ui
                         .selectable_label(self.tool == tool, name)
@@ -655,14 +697,14 @@ impl EmeraldNote {
 
         let mut changed = false;
 
-        let mut changed = false;
-
-        egui::Window::new("Color Picker")
+        let _response = egui::Window::new("Color Picker")
             .id(egui::Id::unique("emerald_color_picker"))
             .resizable(false)
             .collapsible(false)
             .default_pos(ctx.content_rect().left_top() + egui::vec2(24.0, 72.0))
             .show(ctx, |ui| {
+                // Store window rect for click-outside detection
+                _ = ui.memory(|mem| mem.area_rect(egui::Id::unique("emerald_color_picker")));
                 // Close button sets open = false
                 ui.set_min_width(300.0);
 
@@ -674,7 +716,8 @@ impl EmeraldNote {
                 );
 
                 // Sync hue/saturation/brightness from settings if they changed externally.
-                if (self.color_picker_hue / 360.0 - h).abs() > 0.01 {
+// Only sync hue when saturation > 0 to preserve hue when saturation is 0.
+                if s > 0.01 && (self.color_picker_hue / 360.0 - h).abs() > 0.01 {
                     self.color_picker_hue = h * 360.0;
                 }
                 if (self.color_picker_saturation - s).abs() > 0.01 {
@@ -721,10 +764,13 @@ impl EmeraldNote {
 
                 // Saturation-Brightness square
                 ui.label("Saturation / Brightness");
-                let sb_rect = ui.allocate_response(
+                
+                // Allocate response for SB square FIRST (before drawing) for proper interaction
+                let sb_response = ui.allocate_response(
                     egui::vec2(200.0, 200.0),
                     egui::Sense::click_and_drag(),
-                ).rect;
+                );
+                let sb_rect = sb_response.rect;
 
                 // Draw the saturation-brightness gradient using a mesh (much faster).
                 let hue = self.color_picker_hue / 360.0;
@@ -757,9 +803,6 @@ impl EmeraldNote {
                         sb_mesh.indices.extend_from_slice(&[a, b, c, b, d, c]);
                     }
                 }
-                // Allocate response for SB square interaction FIRST
-                let sb_response = ui.allocate_response(egui::vec2(200.0, 200.0), egui::Sense::click_and_drag());
-                let sb_rect = sb_response.rect;
 
                 ui.painter().add(egui::Shape::mesh(sb_mesh));
 
@@ -888,6 +931,11 @@ impl EmeraldNote {
                     ui.label("Recent");
                     self.draw_recent_colors(ui, &mut changed);
                 }
+            
+            // Close on Escape
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.color_picker_open = false;
+            }
             });
 
         if changed {
@@ -1474,6 +1522,7 @@ impl EmeraldNote {
         }
 
         // End stroke if pen pressure went to 0, or safety timeout.
+        // ONLY applies to pen-sourced strokes (mouse strokes use mouse_stroke).
         if self.current.is_some() {
             let ended = !stroke_open
                 || !pen_recent
@@ -1505,7 +1554,149 @@ impl EmeraldNote {
         }
 
         // -------------------------------------------------------------
-        // EGUI DRAG HANDLING — for non-pen tools only.
+        // SELECT TOOL PEN HANDLING — use raw pen pressure like strokes.
+        // -------------------------------------------------------------
+        if self.tool == Tool::Select && stroke_open {
+            // Check if pointer is over canvas (not toolbar/sidebar)
+            if let Some(screen_pos) = response.interact_pointer_pos() {
+                if viewport.contains(screen_pos) {
+                    let world = self.camera.screen_to_world(screen_pos, viewport);
+                    
+                    if !self.select_using_pen {
+                        // Pen just touched down: decide what this press means
+                        self.select_using_pen = true;
+                        self.select_start_pointer = Some(world);
+                        self.decide_select_drag(ui.ctx(), world, viewport, input.modifiers.shift);
+                    } else {
+                        // Pen already down: continue the drag
+                        self.continue_select_drag(ui.ctx(), world, viewport);
+                    }
+                }
+            }
+        } else if self.select_using_pen && !stroke_open {
+            // Pen lifted: end the select drag
+            self.end_select_drag(ui.ctx());
+        }
+
+        // -------------------------------------------------------------
+        // PEN TOOL MOUSE HANDLING — for mouse/trackpad (no pen pressure).
+        // Runs when pen tool is active and we're NOT using a real pen.
+        // -------------------------------------------------------------
+        if self.tool == Tool::Pen && !self.using_pen && !stroke_open {
+            // Check mouse button state from input
+            let primary_down = input.pointer.button_down(egui::PointerButton::Primary);
+            let primary_pressed = input.pointer.button_pressed(egui::PointerButton::Primary);
+            let primary_released = input.pointer.button_released(egui::PointerButton::Primary);
+            
+            // Skip mouse events that came from the tablet (prevents double strokes).
+            // A mouse event is a pen echo if tablet event within 30ms or stroke open.
+            let mouse_from_tablet = pen.is_pen_echo(stroke_open);
+            if mouse_from_tablet {
+                // This mouse event was generated by the tablet pen, ignore it.
+                // Pen samples are already handled above via stroke_open.
+            } else {
+            
+            // Also check if pointer is over canvas
+            let pointer_pos = response.interact_pointer_pos().or_else(|| input.pointer.hover_pos());
+            let pointer_over_canvas = pointer_pos.map(|pos| viewport.contains(pos)).unwrap_or(false);
+            
+            if primary_pressed && pointer_over_canvas && self.mouse_stroke.is_none() {
+                    self.mouse_stroke = Some(Stroke {
+                        points: Vec::new(),
+                        color: self.settings.primary_color,
+                        id: Uuid::new_v4(),
+                    });
+                    self.using_pen = false; // Mouse stroke
+                    
+                    // Add first point at press position
+                    let world = self.camera.screen_to_world(pointer_pos.unwrap(), viewport);
+                    let half_width = self.settings.brush_half_width(0.5, 0.0); // Medium pressure, no tilt
+                    if let Some(stroke) = &mut self.mouse_stroke {
+                        stroke.points.push(InkPoint { pos: world, half_width });
+                    }
+                }
+                println!("MOUSE STROKE CREATED: points={}", self.mouse_stroke.as_ref().map(|s| s.points.len()).unwrap_or(0));
+            }
+            
+            // Only add points for mouse strokes
+            if self.mouse_stroke.is_some() && primary_down {
+                println!("MOUSE STROKE FRAME: points={}", self.mouse_stroke.as_ref().map(|s| s.points.len()).unwrap_or(0));
+                // Request repaint so the live preview updates every frame while dragging
+                ui.ctx().request_repaint();
+                // Collect ALL mouse positions from this frame's drag events
+                let mut mouse_positions = Vec::new();
+                for event in &input.events {
+                    if let egui::Event::PointerMoved(pos) = event {
+                        if viewport.contains(*pos) {
+                            mouse_positions.push(*pos);
+                        }
+                    }
+                }
+                // Also include the current pointer position
+                if let Some(pos) = response.interact_pointer_pos().or_else(|| input.pointer.hover_pos()) {
+                    if viewport.contains(pos) {
+                        mouse_positions.push(pos);
+                    }
+                }
+                
+                // Add points for all positions
+                if let Some(stroke) = &mut self.mouse_stroke {
+                    for pos in mouse_positions {
+                        let world = self.camera.screen_to_world(pos, viewport);
+                        let half_width = self.settings.brush_half_width(0.5, 0.0);
+                        // Skip if too close to last point (0.7 screen points threshold)
+                        if let Some(last) = stroke.points.last() {
+                            let last_screen = self.camera.world_to_screen(last.pos, viewport);
+                            if last_screen.distance(pos) >= 0.7 {
+                                stroke.points.push(InkPoint { pos: world, half_width });
+                            }
+                        } else {
+                            stroke.points.push(InkPoint { pos: world, half_width });
+                        }
+                    }
+                }
+            }
+            
+            // Only end stroke for mouse-sourced strokes on release
+            if primary_released && self.mouse_stroke.is_some() {
+                println!("MOUSE RELEASE: points={}", self.mouse_stroke.as_ref().map(|s| s.points.len()).unwrap_or(0));
+                println!("MOUSE RELEASE: doc.items before={}", self.doc.items.len());
+                // Mouse released: end stroke
+                if let Some(stroke) = self.mouse_stroke.take() {
+                    let point_count = stroke.points.len();
+                    if point_count == 0 {
+                        // Nothing drawn
+                        println!("MOUSE RELEASE: stroke empty, nothing saved");
+                    } else if point_count == 1 {
+                        // Single point = dot (rounded ends handled by drawing)
+                        self.history.record(self.doc.clone());
+                        self.doc.items.push(Arc::new(Item::Stroke(stroke)));
+                        println!("MOUSE RELEASE: saved 1-point stroke");
+                    } else {
+                        self.history.record(self.doc.clone());
+                        self.doc.items.push(Arc::new(Item::Stroke(stroke)));
+                        println!("MOUSE RELEASE: saved {} point stroke", point_count);
+                    }
+                }
+                println!("MOUSE RELEASE: doc.items after={}", self.doc.items.len());
+            }
+            
+            // Safety: end stroke if window loses focus or mouse leaves (mouse strokes only)
+            let pointer_pos = response.interact_pointer_pos().or_else(|| input.pointer.hover_pos());
+            let pointer_over_canvas = pointer_pos.map(|pos| viewport.contains(pos)).unwrap_or(false);
+            if self.mouse_stroke.is_some() && !primary_down && !pointer_over_canvas {
+                // Force-end if mouse left canvas area without proper release
+                if let Some(stroke) = self.mouse_stroke.take() {
+                    if !stroke.points.is_empty() {
+                        self.history.record(self.doc.clone());
+                        self.doc.items.push(Arc::new(Item::Stroke(stroke)));
+                    }
+                }
+            }
+
+            }
+        // -------------------------------------------------------------
+        // EGUI DRAG HANDLING — for non-pen tools only (mouse fallback).
         // -------------------------------------------------------------
 
         // Decide what this drag means, then keep doing that until release.
@@ -1527,7 +1718,9 @@ impl EmeraldNote {
                     }
                     Tool::Select => {
                         if let Some(pos) = response.interact_pointer_pos() {
-                            self.start_select_drag(ui.ctx(), pos, viewport);
+                            let world = self.camera.screen_to_world(pos, viewport);
+                            // Mouse fallback: use egui's drag state, but decide once
+                            self.decide_select_drag(ui.ctx(), world, viewport, input.modifiers.shift);
                         }
                     }
                     Tool::Text => {
@@ -1542,16 +1735,6 @@ impl EmeraldNote {
                         self.selected.clear();
                         if let Some(pos) = response.interact_pointer_pos() {
                             self.erase_to(ui.ctx(), pos, viewport);
-                        }
-                    }
-                    Tool::Lasso => {
-                        self.drag_mode = DragMode::Lasso;
-                        self.lasso_points.clear();
-                        self.lasso_using_pen = false;
-                        self.lasso_last_sample = None;
-                        if let Some(pos) = response.interact_pointer_pos() {
-                            let world = self.camera.screen_to_world(pos, viewport);
-                            self.lasso_points.push(world);
                         }
                     }
                     Tool::Shape(kind) => {
@@ -1739,23 +1922,27 @@ impl EmeraldNote {
         }
     }
 
-    /// Start a Select-tool drag: a handle, the box itself, or an item.
-    /// Also handles group selection drag when multiple items are selected.
-    fn start_select_drag(&mut self, ctx: &egui::Context, screen_pos: Pos2, viewport: Rect) {
-        self.drag_mode = DragMode::Idle;
-        let world = self.camera.screen_to_world(screen_pos, viewport);
+    /// Compute the group bounds of all selected items.
+    fn compute_group_bounds(&self, ctx: &egui::Context) -> Rect {
+        let mut bounds = Rect::NOTHING;
+        for id in &self.selected {
+            if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
+                bounds = bounds.union(item.bounds(ctx));
+            }
+        }
+        bounds
+    }
 
+    /// Decide what a Select tool press means, based on what's under the pointer.
+    /// Called when pen touches down or mouse drag starts.
+    fn decide_select_drag(&mut self, ctx: &egui::Context, world: Pos2, viewport: Rect, shift_held: bool) {
+        let screen_pos = self.camera.world_to_screen(world, viewport);
+        
         // If multiple items selected, check the group box first
         if self.selected.len() > 1 {
-            // Compute group bounds
-            let mut bounds = Rect::NOTHING;
-            for id in &self.selected {
-                if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                    bounds = bounds.union(item.bounds(ctx));
-                }
-            }
+            let bounds = self.compute_group_bounds(ctx);
             if bounds != Rect::NOTHING {
-                let box_on_screen = to_screen(bounds, &self.camera, viewport);
+                let box_on_screen = Self::to_screen(bounds, &self.camera, viewport);
                 let handle_hit = select::hit(box_on_screen, screen_pos);
                 let kind = if select::hit_rotate(box_on_screen, screen_pos) {
                     Some(TransformKind::Rotate)
@@ -1767,44 +1954,141 @@ impl EmeraldNote {
                     None
                 };
                 if let Some(kind) = kind {
+                    self.select_drag_kind = Some(kind);
+                    self.drag_mode = DragMode::Transform;
                     self.begin_group_transform(ctx, kind, world);
                     return;
                 }
             }
         }
 
-        // 1. The handles of the current selection win over everything.
-        if let Some(id) = self.selected.iter().next() {
-            if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                let box_on_screen = to_screen(item.bounds(ctx), &self.camera, viewport);
-                // For clicking, always check handles regardless of box size.
-                // handles_usable() is only for cursor display.
-                let handle_hit = select::hit(box_on_screen, screen_pos);
-                let kind = if item.can_rotate() && select::hit_rotate(box_on_screen, screen_pos) {
-                    Some(TransformKind::Rotate)
-                } else if let Some(handle) = handle_hit {
-                    Some(TransformKind::Resize(handle))
-                } else if box_on_screen.expand(PICK_SLOP).contains(screen_pos) {
-                    Some(TransformKind::Move)
-                } else {
-                    None
-                };
-                if let Some(kind) = kind {
-                    self.begin_transform(ctx, *id, kind, world);
-                    return;
+        // 1. Check handles of single selected item (if only one selected)
+        if self.selected.len() == 1 {
+            if let Some(id) = self.selected.iter().next() {
+                if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
+                    let box_on_screen = Self::to_screen(item.bounds(ctx), &self.camera, viewport);
+                    let handle_hit = select::hit(box_on_screen, screen_pos);
+                    let kind = if item.can_rotate() && select::hit_rotate(box_on_screen, screen_pos) {
+                        Some(TransformKind::Rotate)
+                    } else if let Some(handle) = handle_hit {
+                        Some(TransformKind::Resize(handle))
+                    } else if box_on_screen.expand(PICK_SLOP).contains(screen_pos) {
+                        Some(TransformKind::Move)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        self.select_drag_kind = Some(kind);
+                        self.drag_mode = DragMode::Transform;
+                        self.begin_transform(ctx, *id, kind, world);
+                        return;
+                    }
                 }
             }
         }
 
-        // 2. An item under the pointer: pick it and start moving it.
+        // 2. An item under the pointer: pick it
         if let Some(id) = self.pick(ctx, world) {
-            self.selected.insert(id);
-            self.begin_transform(ctx, id, TransformKind::Move, world);
+            if shift_held {
+                // Shift+press: toggle selection
+                if self.selected.contains(&id) {
+                    self.selected.remove(&id);
+                    // If we removed it and nothing else selected, no drag
+                    if self.selected.is_empty() {
+                        self.drag_mode = DragMode::Idle;
+                        return;
+                    }
+                } else {
+                    self.selected.insert(id);
+                }
+            } else {
+                // Normal press: replace selection with this item
+                self.selected.clear();
+                self.selected.insert(id);
+            }
+            
+            // Start moving the (new) selection
+            if self.selected.len() == 1 {
+                self.select_drag_kind = Some(TransformKind::Move);
+                self.drag_mode = DragMode::Transform;
+                self.begin_transform(ctx, id, TransformKind::Move, world);
+            } else {
+                // Multiple items selected (via Shift+click): move group
+                self.select_drag_kind = Some(TransformKind::Move);
+                self.drag_mode = DragMode::Transform;
+                self.begin_group_transform(ctx, TransformKind::Move, world);
+            }
             return;
         }
 
-        // 3. Empty space: let go of the selection.
-        self.selected.clear();
+        // 3. Empty space: start lasso
+        self.select_drag_kind = None;
+        self.drag_mode = DragMode::Lasso;
+        self.lasso_points.clear();
+        self.lasso_using_pen = self.select_using_pen;
+        self.lasso_last_sample = Some(std::time::Instant::now());
+        self.lasso_points.push(world);
+    }
+
+    /// Continue an ongoing Select tool drag.
+    fn continue_select_drag(&mut self, ctx: &egui::Context, world: Pos2, viewport: Rect) {
+        let screen_pos = self.camera.world_to_screen(world, viewport);
+        
+        match self.drag_mode {
+            DragMode::Transform => {
+                if self.selected.len() > 1 && self.group_transform.is_some() {
+                    self.drag_group_transform(ctx, world);
+                } else if self.transform.is_some() {
+                    self.drag_transform(ctx, world);
+                }
+            }
+            DragMode::Lasso => {
+                // Skip points too close to the last one (2 pixels in screen space)
+                if let Some(last) = self.lasso_points.last() {
+                    let screen_last = self.camera.world_to_screen(*last, viewport);
+                    if screen_last.distance(screen_pos) >= 2.0 {
+                        self.lasso_points.push(world);
+                    }
+                } else {
+                    self.lasso_points.push(world);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// End the Select tool drag.
+    fn end_select_drag(&mut self, ctx: &egui::Context) {
+        match self.drag_mode {
+            DragMode::Transform => {
+                self.transform = None;
+                self.group_transform = None;
+            }
+            DragMode::Lasso => {
+                // Check if it was a tap (very small movement)
+                let is_tap = self.lasso_points.len() < 3;
+                
+                if is_tap {
+                    // Tap on empty space without Shift: clear selection
+                    // Tap with Shift: do nothing (just add to selection, but there's nothing)
+                    if !self.select_using_pen || !self.lasso_using_pen {
+                        // For mouse, we already know it's a click
+                    }
+                    if self.lasso_using_pen {
+                        // For pen, we need to check if Shift was held when starting
+                        // For simplicity: if lasso has < 3 points, treat as tap
+                    }
+                    // The click handler below will handle tap on empty space
+                } else {
+                    self.finish_lasso(ctx);
+                }
+            }
+            _ => {}
+        }
+        self.drag_mode = DragMode::Idle;
+        self.select_using_pen = false;
+        self.select_drag_kind = None;
+        self.select_start_pointer = None;
     }
 
     fn begin_transform(
@@ -1867,7 +2151,7 @@ impl EmeraldNote {
                 ))
             }
             (StartShape::Stroke(points), TransformKind::Resize(handle)) => {
-                let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
                 // The line gets thicker or thinner with the box.
                 let width_scale = ((sx.abs() + sy.abs()) * 0.5).max(0.05);
 
@@ -1928,7 +2212,7 @@ impl EmeraldNote {
                 },
                 TransformKind::Resize(handle),
             ) => {
-                let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
 
                 // Use uniform scale for text (average of sx, sy) for more intuitive feel.
                 // Only use independent sx/sy for non-corner handles.
@@ -1981,7 +2265,7 @@ impl EmeraldNote {
                 Some(Change::Shape(moved))
             }
             (StartShape::Shape(shape), TransformKind::Resize(handle)) => {
-                let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
                 let mut resized = shape.clone();
                 resized.scale(anchor, sx, sy);
                 resized.normalize();
@@ -2003,7 +2287,7 @@ impl EmeraldNote {
                 Some(Change::Image(moved))
             }
             (StartShape::Image(image), TransformKind::Resize(handle)) => {
-                let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
                 let mut resized = image.clone();
                 resized.scale(anchor, sx, sy);
                 Some(Change::Image(resized))
@@ -2141,7 +2425,7 @@ impl EmeraldNote {
                     ))
                 }
                 (StartShape::Stroke(points), TransformKind::Resize(handle)) => {
-                    let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                    let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
                     let width_scale = ((sx.abs() + sy.abs()) * 0.5).max(0.05);
                     Some(Change::Stroke(
                         points
@@ -2182,7 +2466,7 @@ impl EmeraldNote {
                     })
                 }
                 (StartShape::Text { pos, width, font_size, text }, TransformKind::Resize(handle)) => {
-                    let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                    let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
                     let (scale_x, scale_y) = handle.scales();
                     let uniform_scale = if scale_x && scale_y {
                         (sx.abs() * sy.abs()).sqrt() * (if sx * sy >= 0.0 { 1.0 } else { -1.0 })
@@ -2226,7 +2510,7 @@ impl EmeraldNote {
                     Some(Change::Shape(moved))
                 }
                 (StartShape::Shape(shape), TransformKind::Resize(handle)) => {
-                    let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                    let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
                     let mut resized = shape.clone();
                     resized.scale(anchor, sx, sy);
                     resized.normalize();
@@ -2246,7 +2530,7 @@ impl EmeraldNote {
                     Some(Change::Image(moved))
                 }
                 (StartShape::Image(image), TransformKind::Resize(handle)) => {
-                    let (anchor, sx, sy) = resize_factors(drag.start_rect, handle, pointer);
+                    let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
                     let mut resized = image.clone();
                     resized.scale(anchor, sx, sy);
                     Some(Change::Image(resized))
@@ -2368,11 +2652,11 @@ impl EmeraldNote {
     fn hover_cursor(&self, ctx: &egui::Context, screen_pos: Pos2, viewport: Rect) -> CursorIcon {
         if let Some(id) = self.selected.iter().next() {
             if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                let box_on_screen = to_screen(item.bounds(ctx), &self.camera, viewport);
+                let box_on_screen = Self::to_screen(item.bounds(ctx), &self.camera, viewport);
                 if item.can_rotate() && select::hit_rotate(box_on_screen, screen_pos) {
                     return CursorIcon::Grab;
                 }
-                if handles_usable(box_on_screen) {
+                if Self::handles_usable(box_on_screen) {
                     if let Some(handle) = select::hit(box_on_screen, screen_pos) {
                         return handle.cursor();
                     }
@@ -2481,7 +2765,7 @@ impl EmeraldNote {
             // First real character of a new box: remember the page before it
             // existed, then add it.
             self.history.record(self.doc.clone());
-            let index = self.doc.items.len();
+            let _index = self.doc.items.len();
             self.doc.items.push(Arc::new(Item::Text(TextBox {
                 pos: edit.pos,
                 width: edit.width,
@@ -3158,7 +3442,6 @@ impl EmeraldNote {
             Some("png") | Some("jpg") | Some("jpeg") | Some("gif") | Some("bmp") | Some("webp")
         )
     }
-}
 
 /// Page-space rectangle -> screen-space rectangle.
 fn to_screen(world: Rect, camera: &Camera, viewport: Rect) -> Rect {
@@ -3195,9 +3478,78 @@ fn resize_factors(rect: Rect, handle: Handle, pointer: Pos2) -> (Pos2, f32, f32)
     } else {
         1.0
     };
-
     (anchor, sx, sy)
 }
+    /// Draw a thin dashed line for the lasso preview while drawing.
+    fn draw_lasso_preview(&self, painter: &egui::Painter, viewport: Rect) {
+        if self.lasso_points.len() < 2 {
+            return;
+        }
+        let screen_points: Vec<Pos2> = self.lasso_points
+            .iter()
+            .map(|p| self.camera.world_to_screen(*p, viewport))
+            .collect();
+        
+        let dash_length = 6.0;
+        let gap_length = 4.0;
+        let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 190, 255));
+        
+        for i in 0..screen_points.len() - 1 {
+            let a = screen_points[i];
+            let b = screen_points[i + 1];
+            let dir = b - a;
+            let len = dir.length();
+            if len < 1.0 {
+                continue;
+            }
+            let dir = dir / len;
+            let mut pos = 0.0;
+            let mut draw = true;
+            while pos < len {
+                let segment_len = if draw { dash_length } else { gap_length };
+                let end = (pos + segment_len).min(len);
+                if draw {
+                    painter.line_segment([a + dir * pos, a + dir * end], stroke);
+                }
+                pos = end;
+                draw = !draw;
+            }
+        }
+    }
+
+    /// Draw group selection box with handles.
+    fn draw_group_selection(&self, painter: &egui::Painter, viewport: Rect, ctx: &egui::Context) {
+        // Compute bounding box of all selected items in page coordinates
+        let mut bounds = Rect::NOTHING;
+        for id in &self.selected {
+            if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
+                bounds = bounds.union(item.bounds(ctx));
+            }
+        }
+        if bounds == Rect::NOTHING {
+            return;
+        }
+
+        let screen_rect = Self::to_screen(bounds, &self.camera, viewport);
+        
+        // Draw thin outline around each selected item
+        for id in &self.selected {
+            if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
+                let item_screen = Self::to_screen(item.bounds(ctx), &self.camera, viewport);
+                painter.rect_stroke(
+                    item_screen,
+                    2.0,
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 190, 255)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+
+        // Draw group box with handles
+        select::paint(painter, screen_rect, true);
+    }
+}
+
 impl eframe::App for EmeraldNote {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Count frames for FPS debug printing.
@@ -3441,6 +3793,10 @@ impl eframe::App for EmeraldNote {
             if let Some(stroke) = &self.current {
                 stroke.paint_smooth(&painter, &self.camera, viewport, stroke.color);
             }
+            // Live preview of mouse stroke while button held.
+            if let Some(stroke) = &self.mouse_stroke {
+                stroke.paint_smooth(&painter, &self.camera, viewport, stroke.color);
+            }
             // The shape being dragged out right now.
             if let Some(shape) = &self.shape_preview {
                 shape.paint(&painter, &self.camera, viewport, shape.color);
@@ -3508,7 +3864,7 @@ impl eframe::App for EmeraldNote {
                     color: eframe::egui::Color32::PLACEHOLDER,
                     id: Uuid::new_v4(),
                 };
-                let outline = to_screen(probe.bounds(ui.ctx()), &self.camera, viewport);
+                let outline = Self::to_screen(probe.bounds(ui.ctx()), &self.camera, viewport);
                 painter.rect_stroke(
                     outline,
                     2.0,
@@ -3523,18 +3879,17 @@ impl eframe::App for EmeraldNote {
                 if let Some(id) = self.selected.iter().next() {
                     if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
                         let box_on_screen =
-                            to_screen(item.bounds(ui.ctx()), &self.camera, viewport);
+                            Self::to_screen(item.bounds(ui.ctx()), &self.camera, viewport);
                         select::paint(&painter, box_on_screen, item.can_rotate());
                     }
                 }
             }
             // Group selection box (Lasso tool or multiple items selected)
-            if (self.tool == Tool::Lasso || self.selected.len() > 1) && !self.selected.is_empty() && self.editing.is_none() {
-                self.draw_group_selection(&painter, viewport, ui.ctx());
-            }
-            // Lasso preview while drawing
-            if self.tool == Tool::Lasso && self.drag_mode == DragMode::Lasso && self.lasso_points.len() >= 2 {
+            if (self.tool == Tool::Select && self.drag_mode == DragMode::Lasso && self.lasso_points.len() >= 2) {
                 self.draw_lasso_preview(&painter, viewport);
+            }
+            if (self.tool == Tool::Select && self.selected.len() > 1) && !self.selected.is_empty() && self.editing.is_none() {
+                self.draw_group_selection(&painter, viewport, ui.ctx());
             }
 
             // Brush cursor: only show when hovering over canvas.
@@ -3609,107 +3964,5 @@ impl eframe::App for EmeraldNote {
     /// Background color for the canvas.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
-    }
-}
-
-/// Check if a point is inside a polygon using ray casting.
-fn point_in_polygon(point: Pos2, polygon: &[Pos2]) -> bool {
-    if polygon.len() < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut prev = polygon.len() - 1;
-    for curr in 0..polygon.len() {
-        let a = polygon[curr];
-        let b = polygon[prev];
-        if (a.y > point.y) != (b.y > point.y) {
-            let x_intersect = a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x);
-            if point.x < x_intersect {
-                inside = !inside;
-            }
-        }
-        prev = curr;
-    }
-    inside
-}
-
-/// Sample points along a line segment.
-fn sample_segment(a: Pos2, b: Pos2, count: usize) -> Vec<Pos2> {
-    let mut points = Vec::with_capacity(count);
-    for i in 0..count {
-        let t = i as f32 / count as f32;
-        points.push(Pos2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
-    }
-    points
-}
-
-impl EmeraldNote {
-    /// Draw a thin dashed line for the lasso preview while drawing.
-    fn draw_lasso_preview(&self, painter: &egui::Painter, viewport: Rect) {
-        if self.lasso_points.len() < 2 {
-            return;
-        }
-        let screen_points: Vec<Pos2> = self.lasso_points
-            .iter()
-            .map(|p| self.camera.world_to_screen(*p, viewport))
-            .collect();
-        
-        let dash_length = 6.0;
-        let gap_length = 4.0;
-        let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 190, 255));
-        
-        for i in 0..screen_points.len() - 1 {
-            let a = screen_points[i];
-            let b = screen_points[i + 1];
-            let dir = b - a;
-            let len = dir.length();
-            if len < 1.0 {
-                continue;
-            }
-            let dir = dir / len;
-            let mut pos = 0.0;
-            let mut draw = true;
-            while pos < len {
-                let segment_len = if draw { dash_length } else { gap_length };
-                let end = (pos + segment_len).min(len);
-                if draw {
-                    painter.line_segment([a + dir * pos, a + dir * end], stroke);
-                }
-                pos = end;
-                draw = !draw;
-            }
-        }
-    }
-
-    /// Draw group selection box with handles.
-    fn draw_group_selection(&self, painter: &egui::Painter, viewport: Rect, ctx: &egui::Context) {
-        // Compute bounding box of all selected items in page coordinates
-        let mut bounds = Rect::NOTHING;
-        for id in &self.selected {
-            if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                bounds = bounds.union(item.bounds(ctx));
-            }
-        }
-        if bounds == Rect::NOTHING {
-            return;
-        }
-
-        let screen_rect = to_screen(bounds, &self.camera, viewport);
-        
-        // Draw thin outline around each selected item
-        for id in &self.selected {
-            if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                let item_screen = to_screen(item.bounds(ctx), &self.camera, viewport);
-                painter.rect_stroke(
-                    item_screen,
-                    2.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 190, 255)),
-                    egui::StrokeKind::Outside,
-                );
-            }
-        }
-
-        // Draw group box with handles
-        select::paint(painter, screen_rect, true);
     }
 }

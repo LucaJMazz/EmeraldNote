@@ -616,7 +616,6 @@ impl SidebarState {
                         Action::ToolSelect,
                         Action::ToolText,
                         Action::ToolEraser,
-                        Action::ToolLasso,
                     ] {
                         self.shortcut_row(ui, act, &mut action, settings);
                     }
