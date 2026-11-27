@@ -44,10 +44,6 @@ pub struct PenState {
     pub rotation: f32,
     /// When we last saw a real tablet event. `None` until the first one.
     pub last_tablet: Option<Instant>,
-    /// The exact instant of the last tablet event (for pen-echo detection).
-    /// Used to distinguish pen-generated mouse events (within ~30ms of a tablet event)
-    /// from real mouse/trackpad events.
-    pub last_tablet_instant: Option<Instant>,
     /// Raw AppKit event type / subtype, kept for debugging.
     pub event_type: u64,
     pub event_subtype: i16,
@@ -64,7 +60,6 @@ impl PenState {
             tilt_y: 0.0,
             rotation: 0.0,
             last_tablet: None,
-            last_tablet_instant: None,
             event_type: 0,
             event_subtype: 0,
         }
@@ -87,16 +82,16 @@ impl PenState {
             .is_some_and(|t| t.elapsed().as_secs_f32() < 2.0)
     }
 
-    /// True if a tablet event arrived within the last 30 ms, or a pen stroke is open.
+    /// True if a REAL tablet event arrived within the last 30 ms, or a pen stroke is open.
     /// This is used to distinguish pen-generated mouse events (pen echoes) from
-    /// real mouse/trackpad events. A mouse event is a pen echo only if a tablet
-    /// event arrived within the last 30 ms, or a pen stroke is currently open.
+    /// real mouse/trackpad events. A mouse event is a pen echo only if a REAL
+    /// tablet event arrived within the last 30 ms, or a pen stroke is currently open.
     pub fn is_pen_echo(&self, stroke_open: bool) -> bool {
-        // Pen echo if stroke is open, or tablet event within last 30ms
+        // Pen echo if stroke is open, or REAL tablet event within last 30ms
         if stroke_open {
             return true;
         }
-        if let Some(last) = self.last_tablet_instant {
+        if let Some(last) = self.last_tablet {
             if last.elapsed().as_millis() < 30 {
                 return true;
             }
@@ -242,8 +237,8 @@ pub fn install() {
         // A "tablet point" is one pen sample: position + pressure + tilt.
         // macOS sends it either as its own event type or as a mouse event
         // whose subtype says "tablet".
-        let is_tablet_point =
-            kind == NSEventType::TabletPoint || subtype == NSEventSubtype::TabletPoint;
+        // Only actual tablet events (not mouse echoes) are tablet points.
+        let is_tablet_point = kind == NSEventType::TabletPoint;
 
         if is_tablet_point {
             let tilt = event.tilt();
@@ -263,7 +258,6 @@ pub fn install() {
                 state.rotation = event.rotation();
                 let now = Instant::now();
                 state.last_tablet = Some(now);
-                state.last_tablet_instant = Some(now);
                 state.event_type = kind.0 as u64;
                 state.event_subtype = subtype.0;
                 if first_ever {
@@ -328,7 +322,6 @@ pub fn install() {
             if event.isEnteringProximity() {
                 let now = Instant::now();
                 state.last_tablet = Some(now);
-                state.last_tablet_instant = Some(now);
             }
         }
 
