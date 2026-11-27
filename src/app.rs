@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, CursorIcon, Key, MouseWheelSource, MouseWheelUnit, Panel, PointerButton, Pos2, Rect,
+    self, CursorIcon, Key, MouseWheelSource, MouseWheelUnit, Panel, PointerButton, Pos2, Rect, Vec2,
 };
 
 use crate::calculator::Calculator;
 use crate::canvas::Camera;
 use crate::document::{Document, History, Item};
 use crate::image_item::Image;
+use image::ImageReader;
 use crate::ink::{InkPoint, Stroke};
 use crate::paper::{self, Paper, PaperKind};
 use crate::pdf::open_pdf_items;
@@ -271,6 +272,9 @@ pub struct EmeraldNote {
     /// We keep the `TextureHandle` itself, not just its ID, because egui frees
     /// the texture when the last handle is dropped.
     image_textures: std::collections::HashMap<String, egui::TextureHandle>,
+    /// Cached decoded image pixels: path -> (width, height, pixels).
+    /// Pixels are stored as RGBA bytes (4 bytes per pixel).
+    image_pixels: std::collections::HashMap<String, (u32, u32, std::sync::Arc<Vec<u8>>)>,
     /// Debug: show raw pen samples as dots and print count per second.
     debug_pen: bool,
     /// Samples collected this second for debug printing.
@@ -448,6 +452,7 @@ impl EmeraldNote {
             calculator: Calculator::default(),
             context_menu: None,
             image_textures: std::collections::HashMap::new(),
+            image_pixels: std::collections::HashMap::new(),
             debug_pen: false,
             debug_pen_count: 0,
             debug_pen_last_print: std::time::Instant::now(),
@@ -2954,25 +2959,106 @@ impl EmeraldNote {
 
     /// The colour the eyedropper would pick at `world`: the topmost item's
     /// colour, or the page background on empty space.
-    ///
-    /// Images are skipped on purpose: their pixels live in a file on disk and
-    /// mapping a rotated/scaled image back to a pixel is not simple, so we do
-    /// not guess.
-    fn color_at(&self, ctx: &egui::Context, world: Pos2) -> egui::Color32 {
+    fn color_at(&mut self, ctx: &egui::Context, world: Pos2) -> egui::Color32 {
         let tolerance = PICK_SLOP / self.camera.zoom;
-        for item in self.doc.items.iter().rev() {
-            if !item.hit(ctx, world, tolerance) {
-                continue;
-            }
-            match &**item {
+        // Collect items that hit, to avoid borrow conflicts with image_color_at
+        let hits: Vec<Arc<Item>> = self.doc.items.iter().rev()
+            .filter(|item| item.hit(ctx, world, tolerance))
+            .cloned()
+            .collect();
+        
+        for item in hits {
+            let item_ref: &Item = item.as_ref();
+            match item_ref {
                 Item::Stroke(stroke) => return stroke.color,
                 Item::Shape(shape) => return shape.color,
                 Item::Text(text) => return text.color,
-                // Skipped (see above); keep looking at items underneath.
-                Item::Image(_) => continue,
+                Item::Image(image) => {
+                    if let Some(color) = self.image_color_at(image, world) {
+                        return color;
+                    }
+                }
             }
         }
         self.paper.background
+    }
+
+    /// Get the colour of an image at a world position, if the point hits the image.
+    /// Returns None if the point is outside the image or the pixel is transparent.
+    fn image_color_at(&mut self, image: &Image, world: Pos2) -> Option<egui::Color32> {
+        // Get pixel data first (releases mutable borrow immediately)
+        let (img_width, img_height, pixels) = self.get_image_pixels(image)?;
+        
+        // Convert world position to image coordinates
+        let center = image.bounds().center();
+        let v = world - center;
+        let (sin, cos) = (-image.rotation).sin_cos();
+        let local = center + Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos);
+        let bounds = image.bounds();
+        let local_in_bounds = local - bounds.min;
+        
+        // Check if point is within image display bounds
+        if local_in_bounds.x < 0.0 || local_in_bounds.y < 0.0 ||
+           local_in_bounds.x >= image.width || local_in_bounds.y >= image.height {
+            return None;
+        }
+        
+        // Convert to pixel coordinates
+        let px = (local_in_bounds.x / image.width * img_width as f32) as u32;
+        let py = (local_in_bounds.y / image.height * img_height as f32) as u32;
+        
+        // Check bounds
+        if px >= img_width || py >= img_height {
+            return None;
+        }
+        
+        // Get pixel data (clone the Arc to avoid borrow issues)
+        let (_, _, pixels) = self.get_image_pixels(image)?;
+        
+        let idx = (py * img_width + px) as usize * 4;
+        if idx + 3 >= pixels.len() {
+            return None;
+        }
+        
+        let r = pixels[idx];
+        let g = pixels[idx + 1];
+        let b = pixels[idx + 2];
+        let a = pixels[idx + 3];
+        
+        // Skip almost transparent pixels (alpha < 10)
+        if a < 10 {
+            return None;
+        }
+        
+        Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a))
+    }
+
+    /// Get cached image pixels, loading from disk if needed.
+    /// Returns (width, height, Arc<Vec<u8>>) where pixels are RGBA bytes.
+    fn get_image_pixels(&mut self, image: &Image) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        if let Some(cached) = self.image_pixels.get(&image.path) {
+            return Some(cached.clone());
+        }
+        
+        // Load from disk
+        let image_path = crate::storage::notes_root().join(&image.path);
+        let reader = match ImageReader::open(&image_path) {
+            Ok(reader) => reader,
+            Err(_) => return None,
+        };
+        
+        let img = match reader.decode() {
+            Ok(img) => img,
+            Err(_) => return None,
+        };
+        
+        let rgba = img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let pixels = Arc::new(rgba.into_raw());
+        
+        let result = (width, height, pixels.clone());
+        self.image_pixels.insert(image.path.clone(), result.clone());
+        Some(result)
     }
 
     /// Set the primary (or secondary) colour from the eyedropper, and keep the
