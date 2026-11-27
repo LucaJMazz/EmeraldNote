@@ -22,7 +22,7 @@ use crate::paper::{self, Paper, PaperKind};
 use crate::pdf::open_pdf_items;
 use crate::pen;
 use crate::select::{self, Handle};
-use crate::settings::{Action, Settings, shortcut_held, shortcut_pressed};
+use crate::settings::{Action, Settings, shortcut_held, shortcut_held_allow_shift, shortcut_pressed};
 use crate::shape::{Body, Shape, ShapeKind};
 use uuid::Uuid;
 use crate::sidebar::{SidebarAction, SidebarState};
@@ -91,6 +91,8 @@ pub enum Tool {
     Select,
     Text,
     Eraser,
+    /// Pick a colour from whatever is under the pointer.
+    Eyedropper,
     /// One of the nine shape tools. The kind is remembered inside the tool so
     /// the toolbar button can stay highlighted while you draw.
     Shape(ShapeKind),
@@ -240,6 +242,14 @@ pub struct EmeraldNote {
     select_using_pen: bool,            // True if select drag uses real pen
     select_drag_kind: Option<TransformKind>, // What the select drag means
     select_start_pointer: Option<Pos2>, // World pos when drag started
+    /// Eyedropper: the tool to return to when the hold key is released.
+    eyedropper_hold_return: Option<Tool>,
+    /// Eyedropper: true once the current pen press has already picked.
+    eyedropper_using_pen: bool,
+    /// True while the picker's eyedropper button is armed.
+    eyedropper_armed: bool,
+    /// Tool to go back to after the armed eyedropper is done.
+    eyedropper_armed_return: Option<Tool>,
     /// Sidebar state: folders, pages, current page settings.
     sidebar: SidebarState,
     /// Current folder ID (for saving).
@@ -285,6 +295,8 @@ pub struct EmeraldNote {
     color_picker_brightness: f32,
     /// Hex input string for color picker.
     color_picker_hex: String,
+    /// Whether the hex input box has keyboard focus.
+    color_picker_hex_focus: bool,
 }
 
 /// Context menu state for right-clicking anywhere on the canvas.
@@ -423,6 +435,10 @@ impl EmeraldNote {
             select_using_pen: false,
             select_drag_kind: None,
             select_start_pointer: None,
+            eyedropper_hold_return: None,
+            eyedropper_using_pen: false,
+            eyedropper_armed: false,
+            eyedropper_armed_return: None,
             sidebar,
             current_folder_id,
             current_page_id,
@@ -444,6 +460,7 @@ impl EmeraldNote {
             color_picker_saturation: 1.0,
             color_picker_brightness: 1.0,
             color_picker_hex: String::new(),
+            color_picker_hex_focus: false,
         }
     }
 
@@ -697,10 +714,25 @@ impl EmeraldNote {
 
         let mut changed = false;
 
+        // While the eyedropper is armed, make the window see-through so the
+        // page underneath is easy to aim at. The window can also be dragged.
+        let style = ctx.style_of(egui::Theme::Dark);
+        let mut window_frame = egui::Frame::window(&style);
+        if self.eyedropper_armed {
+            let fill = style.visuals.window_fill();
+            window_frame = window_frame.fill(egui::Color32::from_rgba_unmultiplied(
+                fill.r(),
+                fill.g(),
+                fill.b(),
+                130,
+            ));
+        }
+
         let _response = egui::Window::new("Color Picker")
             .id(egui::Id::unique("emerald_color_picker"))
             .resizable(false)
             .collapsible(false)
+            .frame(window_frame)
             .default_pos(ctx.content_rect().left_top() + egui::vec2(24.0, 72.0))
             .show(ctx, |ui| {
                 // Store window rect for click-outside detection
@@ -709,23 +741,6 @@ impl EmeraldNote {
                 ui.set_min_width(300.0);
 
                 let color = self.settings.current_color();
-                let (h, s, v) = Self::rgb_to_hsv(
-                    color.r() as f32 / 255.0,
-                    color.g() as f32 / 255.0,
-                    color.b() as f32 / 255.0,
-                );
-
-                // Sync hue/saturation/brightness from settings if they changed externally.
-// Only sync hue when saturation > 0 to preserve hue when saturation is 0.
-                if s > 0.01 && (self.color_picker_hue / 360.0 - h).abs() > 0.01 {
-                    self.color_picker_hue = h * 360.0;
-                }
-                if (self.color_picker_saturation - s).abs() > 0.01 {
-                    self.color_picker_saturation = s;
-                }
-                if (self.color_picker_brightness - v).abs() > 0.01 {
-                    self.color_picker_brightness = v;
-                }
 
                 // Current vs new color preview
                 let new_color = Self::hsv_to_rgb(
@@ -828,6 +843,16 @@ impl EmeraldNote {
                         self.color_picker_saturation = (local.x / 200.0).clamp(0.0, 1.0);
                         self.color_picker_brightness = (1.0 - local.y / 200.0).clamp(0.0, 1.0);
                         changed = true;
+                        let rgb = Self::hsv_to_rgb(
+                            self.color_picker_hue / 360.0,
+                            self.color_picker_saturation,
+                            self.color_picker_brightness,
+                        );
+                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                            self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+                            (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+                            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                        );
                     }
                 }
 
@@ -883,6 +908,16 @@ impl EmeraldNote {
                     if let Some(pos) = hue_response.interact_pointer_pos() {
                         self.color_picker_hue = ((pos.x - hue_rect.min.x) / 200.0).clamp(0.0, 1.0) * 360.0;
                         changed = true;
+                        let rgb = Self::hsv_to_rgb(
+                            self.color_picker_hue / 360.0,
+                            self.color_picker_saturation,
+                            self.color_picker_brightness,
+                        );
+                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                            self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+                            (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+                            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                        );
                     }
                 }
 
@@ -894,22 +929,76 @@ impl EmeraldNote {
                     let hex_response = ui.add(
                         egui::TextEdit::singleline(&mut self.color_picker_hex)
                             .desired_width(100.0)
-                            .font(egui::FontId::monospace(14.0)),
+                            .font(egui::FontId::monospace(14.0))
+                            .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Enter)))
+                            .hint_text("#RRGGBB"),
                     );
-                    if hex_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+
+                    // Arm the eyedropper: the next canvas click picks a colour.
+                    let eyedropper_button = ui
+                        .add(egui::Button::new("◉").selected(self.eyedropper_armed))
+                        .on_hover_text("Pick a colour from the page");
+                    if eyedropper_button.clicked() {
+                        if self.eyedropper_armed {
+                            self.disarm_eyedropper();
+                        } else {
+                            self.arm_eyedropper();
+                        }
+                    }
+
+                    // Track focus state. While focused, the text belongs to the user.
+                    let hex_has_focus = hex_response.has_focus();
+                    self.color_picker_hex_focus = hex_has_focus;
+
+                    // Enter (or clicking away) commits. While typing, a valid
+                    // hex code applies straight away so the preview follows.
+                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let commit = hex_response.lost_focus() || (hex_has_focus && enter_pressed);
+
+                    if hex_has_focus || commit {
                         if let Some(c) = Self::hex_to_color(&self.color_picker_hex) {
                             let (h, s, v) = Self::rgb_to_hsv(c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0);
                             self.color_picker_hue = h * 360.0;
                             self.color_picker_saturation = s;
                             self.color_picker_brightness = v;
                             changed = true;
+                            if commit {
+                                let rgb = Self::hsv_to_rgb(
+                                    self.color_picker_hue / 360.0,
+                                    self.color_picker_saturation,
+                                    self.color_picker_brightness,
+                                );
+                                println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                                    self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+                                    (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+                                    if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                                );
+                            }
                         }
                     }
+
+                    // Never rewrite the text while it has focus. When it loses
+                    // focus, show the current colour again (drops partial input).
+                    if !hex_has_focus {
+                        let (r, g, b) = Self::hsv_to_rgb(
+                            self.color_picker_hue / 360.0,
+                            self.color_picker_saturation,
+                            self.color_picker_brightness,
+                        );
+                        let color = egui::Color32::from_rgb(
+                            (r * 255.0) as u8,
+                            (g * 255.0) as u8,
+                            (b * 255.0) as u8,
+                        );
+                        self.color_picker_hex = Self::color_to_hex(color);
+                    }
                     if ui.button("OK").clicked() {
+                        self.disarm_eyedropper();
                         self.apply_color_picker_color(new_color32);
                         self.color_picker_open = false;
                     }
                     if ui.button("Cancel").clicked() {
+                        self.disarm_eyedropper();
                         self.color_picker_open = false;
                     }
                 });
@@ -932,9 +1021,14 @@ impl EmeraldNote {
                     self.draw_recent_colors(ui, &mut changed);
                 }
             
-            // Close on Escape
+            // Escape disarms the eyedropper, or closes the window when it is
+            // not armed.
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.color_picker_open = false;
+                if self.eyedropper_armed {
+                    self.disarm_eyedropper();
+                } else {
+                    self.color_picker_open = false;
+                }
             }
             });
 
@@ -1016,9 +1110,25 @@ impl EmeraldNote {
                     );
                     let response = ui.interact(rect, ui.scope_id().with(format!("swatch_{}", i)), egui::Sense::click());
                     if response.clicked() {
+                        // Update picker state from the swatch color
+                        let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
+                        self.color_picker_hue = h * 360.0;
+                        self.color_picker_saturation = s;
+                        self.color_picker_brightness = v;
+                        self.color_picker_hex = Self::color_to_hex(*color);
                         self.settings.set_current_color(*color);
                         self.settings.add_recent_color(*color);
                         *changed = true;
+                        let rgb = Self::hsv_to_rgb(
+                            self.color_picker_hue / 360.0,
+                            self.color_picker_saturation,
+                            self.color_picker_brightness,
+                        );
+                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                            self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+                            (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+                            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                        );
                     }
                     if response.secondary_clicked() && i < self.settings.custom_swatches.len() {
                         to_remove = Some(i);
@@ -1072,6 +1182,16 @@ impl EmeraldNote {
                     if response.clicked() {
                         self.settings.set_current_color(*color);
                         *changed = true;
+                        let rgb = Self::hsv_to_rgb(
+                            self.color_picker_hue / 360.0,
+                            self.color_picker_saturation,
+                            self.color_picker_brightness,
+                        );
+                        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+                            self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+                            (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+                            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+                        );
                     }
                     if (i + 1) % 10 == 0 {
                         ui.end_row();
@@ -1082,9 +1202,27 @@ impl EmeraldNote {
 
     /// Apply the color picker color to the selected slot (primary or secondary).
     fn apply_color_picker_color(&mut self, color: egui::Color32) {
+        // Update picker state from the applied color
+        let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
+        self.color_picker_hue = h * 360.0;
+        self.color_picker_saturation = s;
+        self.color_picker_brightness = v;
+        self.color_picker_hex = Self::color_to_hex(color);
+        
         self.settings.set_current_color(color);
         self.settings.add_recent_color(color);
         self.color_picker_open = false;
+        
+        let rgb = Self::hsv_to_rgb(
+            self.color_picker_hue / 360.0,
+            self.color_picker_saturation,
+            self.color_picker_brightness,
+        );
+        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+            self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+            (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+        );
     }
 
     /// Make the brush one step larger or smaller with [ and ].
@@ -1103,6 +1241,11 @@ impl EmeraldNote {
 
     /// Switch tools and drop anything that only belonged to the old tool.
     fn choose_tool(&mut self, tool: Tool) {
+        // Picking another tool cancels an armed picker eyedropper.
+        if tool != Tool::Eyedropper && self.eyedropper_armed {
+            self.eyedropper_armed = false;
+            self.eyedropper_armed_return = None;
+        }
         // Leaving the tool also ends any typing session.
         self.finish_text_edit();
         self.tool = tool;
@@ -1121,12 +1264,92 @@ impl EmeraldNote {
         self.color_picker_brightness = v;
         self.color_picker_hex = Self::color_to_hex(color);
         self.color_picker_open = true;
+        let rgb = Self::hsv_to_rgb(
+            self.color_picker_hue / 360.0,
+            self.color_picker_saturation,
+            self.color_picker_brightness,
+        );
+        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+            self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+            (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+        );
     }
 
     fn swap_colors(&mut self) {
         std::mem::swap(&mut self.settings.primary_color, &mut self.settings.secondary_color);
         self.settings_dirty = true;
+        // Update picker state to match the swapped color
+        let color = self.settings.current_color();
+        let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
+        self.color_picker_hue = h * 360.0;
+        self.color_picker_saturation = s;
+        self.color_picker_brightness = v;
+        self.color_picker_hex = Self::color_to_hex(color);
+        let rgb = Self::hsv_to_rgb(
+            self.color_picker_hue / 360.0,
+            self.color_picker_saturation,
+            self.color_picker_brightness,
+        );
+        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
+            self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
+            (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
+            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
+        );
     }
+
+    /// Arm the eyedropper: the next canvas click/tap picks a colour.
+    /// If the colour picker window is open, it stays open.
+    fn arm_eyedropper(&mut self) {
+        if self.color_picker_open {
+            self.eyedropper_armed = true;
+            self.eyedropper_armed_return = Some(self.tool);
+            self.tool = Tool::Eyedropper;
+        }
+    }
+
+    /// Disarm the eyedropper: restore the previous tool and clear armed state.
+    fn disarm_eyedropper(&mut self) {
+        if self.eyedropper_armed {
+            self.eyedropper_armed = false;
+            if let Some(previous) = self.eyedropper_armed_return.take() {
+                self.tool = previous;
+            }
+        }
+    }
+
+    /// Finish an eyedropper pick: apply the colour to the picker's current slot,
+    /// then disarm. If the picker is armed, the colour goes into the picker's
+    /// active slot (primary or secondary). If it's a hold-I pick, ignore shift.
+    fn finish_eyedropper_pick(&mut self, color: egui::Color32, _shift: bool) {
+        if self.eyedropper_armed {
+            // Apply the picked colour to the picker's active slot (primary/secondary)
+            if self.settings.selected_color_index == 0 {
+                self.settings.primary_color = color;
+            } else {
+                self.settings.secondary_color = color;
+            }
+            self.settings.add_recent_color(color);
+            // Update picker state to match
+            let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
+            self.color_picker_hue = h * 360.0;
+            self.color_picker_saturation = s;
+            self.color_picker_brightness = v;
+            self.color_picker_hex = Self::color_to_hex(color);
+            self.settings_dirty = true;
+            self.disarm_eyedropper();
+        } else {
+            // Hold-I temporary eyedropper (not armed): shift selects secondary
+            if _shift {
+                self.settings.secondary_color = color;
+            } else {
+                self.settings.primary_color = color;
+            }
+            self.settings.add_recent_color(color);
+            self.settings_dirty = true;
+        }
+    }
+
 
     /// Convert RGB (0-1) to HSV.
     fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
@@ -1176,7 +1399,7 @@ impl EmeraldNote {
         format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
     }
 
-    /// Parse hex string like "#RRGGBB" or "#RRGGBBAA" to Color32.
+    /// Parse hex string like "#RRGGBB", "#RRGGBBAA", "#RGB", or "#RGBA" to Color32.
     fn hex_to_color(hex: &str) -> Option<egui::Color32> {
         let hex = hex.trim_start_matches('#');
         if hex.len() == 6 {
@@ -1189,6 +1412,19 @@ impl EmeraldNote {
             let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
             let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
             let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a))
+        } else if hex.len() == 3 {
+            // Short form #RGB
+            let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
+            Some(egui::Color32::from_rgb(r, g, b))
+        } else if hex.len() == 4 {
+            // Short form #RGBA
+            let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
+            let a = u8::from_str_radix(&hex[3..4].repeat(2), 16).ok()?;
             Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a))
         } else {
             None
@@ -1233,6 +1469,12 @@ impl EmeraldNote {
         // While a text box is open, the text editor owns the keyboard and the
         // pointer. `ui()` closes it on Escape or a click outside.
         if self.editing.is_some() {
+            return;
+        }
+
+        // A focused text field (such as the colour picker's hex box) owns the
+        // keyboard, so no app shortcut may run while it is being typed into.
+        if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
 
@@ -1425,6 +1667,10 @@ impl EmeraldNote {
         // Tool shortcuts (only when not dragging, not typing).
         if !response.dragged() && self.editing.is_none() {
             for action in Action::ALL {
+                // The eyedropper is a hold-only tool, handled just below.
+                if action == Action::ToolEyedropper {
+                    continue;
+                }
                 if let Some(tool) = action.tool() {
                     if shortcut_pressed(&input, &self.settings, action) && self.tool != tool {
                         self.choose_tool(tool);
@@ -1432,6 +1678,18 @@ impl EmeraldNote {
                     }
                 }
             }
+        }
+
+        // Eyedropper: hold its shortcut to use it, release to go back to the
+        // tool you had before (the same idea as the held pan/zoom keys).
+        let eyedropper_held = shortcut_held_allow_shift(&input, &self.settings, Action::ToolEyedropper);
+        if eyedropper_held {
+            if self.eyedropper_hold_return.is_none() && self.tool != Tool::Eyedropper {
+                self.eyedropper_hold_return = Some(self.tool);
+                self.choose_tool(Tool::Eyedropper);
+            }
+        } else if let Some(previous) = self.eyedropper_hold_return.take() {
+            self.choose_tool(previous);
         }
 
         // -------------------------------------------------------------
@@ -1579,6 +1837,48 @@ impl EmeraldNote {
         }
 
         // -------------------------------------------------------------
+        // EYEDROPPER — one pick per press, with pen or mouse.
+        // It never starts a stroke or a selection.
+        // -------------------------------------------------------------
+        if self.tool == Tool::Eyedropper || self.eyedropper_armed {
+            let pointer_pos = response
+                .interact_pointer_pos()
+                .or_else(|| input.pointer.hover_pos());
+            let over_canvas = response.contains_pointer()
+                && pointer_pos.is_some_and(|pos| viewport.contains(pos));
+
+            // Pen: the same rule as the Pen tool — a press is pressure 0 -> >0.
+            if stroke_open {
+                if !self.eyedropper_using_pen {
+                    self.eyedropper_using_pen = true;
+                    if over_canvas {
+                        let world = self.camera.screen_to_world(pointer_pos.unwrap(), viewport);
+                        let color = self.color_at(ui.ctx(), world);
+                        self.finish_eyedropper_pick(color, input.modifiers.shift);
+                    }
+                }
+            } else {
+                // Pen lifted: the next press may pick again.
+                self.eyedropper_using_pen = false;
+            }
+
+            // Mouse/trackpad: pick on the press that starts the click.
+            // A tablet's synthetic mouse press is skipped so a pen click is
+            // not handled twice.
+            if !stroke_open
+                && !pen.is_pen_echo(stroke_open)
+                && input.pointer.button_pressed(egui::PointerButton::Primary)
+                && over_canvas
+            {
+                let world = self.camera.screen_to_world(pointer_pos.unwrap(), viewport);
+                let color = self.color_at(ui.ctx(), world);
+                self.finish_eyedropper_pick(color, input.modifiers.shift);
+            }
+        } else {
+            self.eyedropper_using_pen = false;
+        }
+
+        // -------------------------------------------------------------
         // PEN TOOL MOUSE HANDLING — for mouse/trackpad (no pen pressure).
         // Runs when pen tool is active and we're NOT using a real pen.
         // -------------------------------------------------------------
@@ -1714,6 +2014,10 @@ impl EmeraldNote {
                     Tool::Pen => {
                         // Pen strokes are handled above via pressure.
                         // This block only runs if pressure didn't start a stroke.
+                        self.drag_mode = DragMode::Idle;
+                    }
+                    Tool::Eyedropper => {
+                        // The pick happens on the press above; dragging does nothing.
                         self.drag_mode = DragMode::Idle;
                     }
                     Tool::Select => {
@@ -2646,6 +2950,50 @@ impl EmeraldNote {
             .rev()
             .find(|&index| self.doc.items[index].hit(ctx, world, tolerance))
             .map(|index| self.doc.items[index].id())
+    }
+
+    /// The colour the eyedropper would pick at `world`: the topmost item's
+    /// colour, or the page background on empty space.
+    ///
+    /// Images are skipped on purpose: their pixels live in a file on disk and
+    /// mapping a rotated/scaled image back to a pixel is not simple, so we do
+    /// not guess.
+    fn color_at(&self, ctx: &egui::Context, world: Pos2) -> egui::Color32 {
+        let tolerance = PICK_SLOP / self.camera.zoom;
+        for item in self.doc.items.iter().rev() {
+            if !item.hit(ctx, world, tolerance) {
+                continue;
+            }
+            match &**item {
+                Item::Stroke(stroke) => return stroke.color,
+                Item::Shape(shape) => return shape.color,
+                Item::Text(text) => return text.color,
+                // Skipped (see above); keep looking at items underneath.
+                Item::Image(_) => continue,
+            }
+        }
+        self.paper.background
+    }
+
+    /// Set the primary (or secondary) colour from the eyedropper, and keep the
+    /// colour picker in step exactly like clicking a swatch does.
+    fn apply_eyedropper_color(&mut self, color: egui::Color32, secondary: bool) {
+        if secondary {
+            self.settings.secondary_color = color;
+        } else {
+            self.settings.primary_color = color;
+        }
+        self.settings.add_recent_color(color);
+        let (h, s, v) = Self::rgb_to_hsv(
+            color.r() as f32 / 255.0,
+            color.g() as f32 / 255.0,
+            color.b() as f32 / 255.0,
+        );
+        self.color_picker_hue = h * 360.0;
+        self.color_picker_saturation = s;
+        self.color_picker_brightness = v;
+        self.color_picker_hex = Self::color_to_hex(color);
+        self.settings_dirty = true;
     }
 
     /// What cursor the Select tool should show at this screen position.
@@ -3928,6 +4276,34 @@ impl eframe::App for EmeraldNote {
                         ERASE_RADIUS,
                         egui::Stroke::new(1.5, egui::Color32::from_gray(200)),
                     );
+                }
+            }
+
+            // Eyedropper: a small filled circle showing the colour it would pick.
+            if self.tool == Tool::Eyedropper {
+                // The colour under the pointer changes without any input event,
+                // so keep redrawing while this tool is active.
+                ui.ctx().request_repaint();
+                let pointer = response
+                    .hover_pos()
+                    .or_else(|| response.interact_pointer_pos());
+                if let Some(pos) = pointer {
+                    if response.contains_pointer() && viewport.contains(pos) {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                        let world = self.camera.screen_to_world(pos, viewport);
+                        let color = self.color_at(ui.ctx(), world);
+                        painter.circle_filled(pos, 8.0, color);
+                        painter.circle_stroke(
+                            pos,
+                            8.0,
+                            egui::Stroke::new(2.0, egui::Color32::WHITE),
+                        );
+                        painter.circle_stroke(
+                            pos,
+                            9.5,
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(40)),
+                        );
+                    }
                 }
             }
 

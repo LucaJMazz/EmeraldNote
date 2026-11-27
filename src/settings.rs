@@ -140,6 +140,7 @@ pub enum Action {
     ToolSelect,
     ToolText,
     ToolEraser,
+    ToolEyedropper,
     ToolLasso,
     // Brush
     BrushSmaller,
@@ -167,11 +168,12 @@ pub enum Action {
 
 impl Action {
     /// All actions, in a logical order for the settings UI.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::ToolPen,
         Self::ToolSelect,
         Self::ToolText,
         Self::ToolEraser,
+        Self::ToolEyedropper,
         Self::BrushSmaller,
         Self::BrushBigger,
         Self::ShapeLine,
@@ -200,6 +202,7 @@ impl Action {
             Self::ToolSelect => "Select tool",
             Self::ToolText => "Text tool",
             Self::ToolEraser => "Eraser tool",
+            Self::ToolEyedropper => "Eyedropper tool (hold)",
             Self::ToolLasso => "Lasso tool",
             Self::BrushSmaller => "Brush size down",
             Self::BrushBigger => "Brush size up",
@@ -230,6 +233,7 @@ impl Action {
             Self::ToolSelect => Some(Shortcut::new("V", false, false, false, false)), // V
             Self::ToolText => Some(Shortcut::new("T", false, false, false, true)), // Cmd+T
             Self::ToolEraser => Some(Shortcut::new("E", false, false, false, true)), // Cmd+E
+            Self::ToolEyedropper => Some(Shortcut::new("I", false, false, false, false)), // I (hold)
             Self::ToolLasso => Some(Shortcut::new("L", false, false, false, true)), // Cmd+L
             Self::BrushSmaller => Some(Shortcut::new("[", false, false, false, false)), // [
             Self::BrushBigger => Some(Shortcut::new("]", false, false, false, false)), // ]
@@ -263,6 +267,7 @@ impl Action {
             Self::ToolSelect => Some(Tool::Select),
             Self::ToolText => Some(Tool::Text),
             Self::ToolEraser => Some(Tool::Eraser),
+            Self::ToolEyedropper => Some(Tool::Eyedropper),
             Self::ToolLasso => None, // Removed: Lasso is now part of Select tool
             Self::ShapeLine => Some(Tool::Shape(ShapeKind::Line)),
             Self::ShapeDashedLine => Some(Tool::Shape(ShapeKind::DashedLine)),
@@ -539,6 +544,34 @@ pub fn shortcut_held(
         }
 
         modifiers_match(&sc, input.modifiers)
+    } else {
+        false
+    }
+}
+
+/// Like [`shortcut_held`], but Shift does not have to match. The eyedropper
+/// uses Shift+click for the secondary colour, so pressing Shift must not end
+/// the held tool.
+pub fn shortcut_held_allow_shift(
+    input: &eframe::egui::InputState,
+    settings: &Settings,
+    action: Action,
+) -> bool {
+    let sc = settings
+        .get_shortcut(action)
+        .or_else(|| action.default_shortcut());
+    if let Some(sc) = sc {
+        let Some(key) = eframe::egui::Key::from_name(&sc.key) else {
+            return false;
+        };
+        if !input.key_down(key) {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        let (cmd, ctrl) = (input.modifiers.mac_cmd, input.modifiers.ctrl);
+        #[cfg(not(target_os = "macos"))]
+        let (cmd, ctrl) = (input.modifiers.ctrl, false);
+        sc.meta == cmd && sc.ctrl == ctrl && sc.alt == input.modifiers.alt
     } else {
         false
     }
