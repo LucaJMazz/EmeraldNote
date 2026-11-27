@@ -1686,14 +1686,32 @@ impl EmeraldNote {
         }
 
         // Bare 'C' key opens calculator at cursor (quick access).
-        // Only when not typing and no modifiers (Cmd+C is copy).
+        // Only when not typing, no modifiers (Cmd+C is copy), and no text field has focus.
         if input.key_pressed(Key::C) && !input.modifiers.command && !input.modifiers.ctrl {
-            if self.editing.is_none() {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    self.calculator.open_at(pos);
+            // Check if any text field has real focus using egui's focus state
+            let has_text_focus = ui.ctx().memory(|mem| {
+                mem.focused().is_some()
+            });
+            if self.editing.is_none() && !has_text_focus {
+                // Determine position: pen hover > pointer hover > viewport center
+                let pos = if let Some(pen_pos) = crate::pen::last_hover_pos() {
+                    pen_pos
+                } else if let Some(ptr_pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                    ptr_pos
                 } else {
-                    self.calculator.toggle();
-                }
+                    viewport.center()
+                };
+                self.calculator.open_at(pos);
+                self.calculator.clear_on_open = true; // Clear text on next open
+                self.calculator.request_focus = true; // Request focus on first frame
+                // Consume BOTH the Key event AND the Text event for 'c'/'C'
+                ui.ctx().input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, Key::C);
+                    // Also consume the Text event that would insert 'c' or 'C'
+                    i.events.retain(|e| {
+                        !matches!(e, egui::Event::Text(t) if t == "c" || t == "C")
+                    });
+                });
             }
         }
 
@@ -2066,12 +2084,22 @@ impl EmeraldNote {
             let pointer_over_canvas = pointer_pos.map(|pos| viewport.contains(pos)).unwrap_or(false);
             
             if primary_pressed && pointer_over_canvas && self.mouse_stroke.is_none() {
+                    // Check if Shift is held -> straight line mode
+                    let straight_line = input.modifiers.shift;
+                    let straight_line_start = if straight_line {
+                        Some(self.camera.screen_to_world(pointer_pos.unwrap(), viewport))
+                    } else {
+                        None
+                    };
+                    
                     self.mouse_stroke = Some(Stroke {
                         points: Vec::new(),
                         color: self.settings.primary_color,
                         id: Uuid::new_v4(),
                     });
                     self.using_pen = false; // Mouse stroke
+                    self.straight_line_mode = straight_line;
+                    self.straight_line_start = straight_line_start;
                     
                     // Add first point at press position
                     let world = self.camera.screen_to_world(pointer_pos.unwrap(), viewport);
@@ -2104,19 +2132,42 @@ impl EmeraldNote {
                     }
                 }
                 
-                // Add points for all positions
+                // Add points for all positions (with straight line constraint if active)
                 if let Some(stroke) = &mut self.mouse_stroke {
-                    for pos in mouse_positions {
-                        let world = self.camera.screen_to_world(pos, viewport);
-                        let half_width = self.settings.brush_half_width(0.5, 0.0);
-                        // Skip if too close to last point (0.7 screen points threshold)
-                        if let Some(last) = stroke.points.last() {
-                            let last_screen = self.camera.world_to_screen(last.pos, viewport);
-                            if last_screen.distance(pos) >= 0.7 {
+                    // Check if Shift is currently held for straight line mode
+                    let shift_held = input.modifiers.shift;
+                    let in_straight_line = self.straight_line_mode && shift_held;
+                    
+                    if in_straight_line {
+                        // Straight line mode: replace all points with start + current end
+                        if let Some(start) = self.straight_line_start {
+                            if let Some(pos) = mouse_positions.last() {
+                                let world = self.camera.screen_to_world(*pos, viewport);
+                                let half_width = self.settings.brush_half_width(0.5, 0.0);
+                                stroke.points.clear();
+                                stroke.points.push(InkPoint { pos: start, half_width });
                                 stroke.points.push(InkPoint { pos: world, half_width });
                             }
-                        } else {
-                            stroke.points.push(InkPoint { pos: world, half_width });
+                        }
+                    } else {
+                        // Normal freehand stroke - also handle Shift release
+                        if self.straight_line_mode && !shift_held {
+                            // Shift was released: exit straight line mode, keep existing points as freehand
+                            self.straight_line_mode = false;
+                            self.straight_line_start = None;
+                        }
+                        for pos in mouse_positions {
+                            let world = self.camera.screen_to_world(pos, viewport);
+                            let half_width = self.settings.brush_half_width(0.5, 0.0);
+                            // Skip if too close to last point (0.7 screen points threshold)
+                            if let Some(last) = stroke.points.last() {
+                                let last_screen = self.camera.world_to_screen(last.pos, viewport);
+                                if last_screen.distance(pos) >= 0.7 {
+                                    stroke.points.push(InkPoint { pos: world, half_width });
+                                }
+                            } else {
+                                stroke.points.push(InkPoint { pos: world, half_width });
+                            }
                         }
                     }
                 }
@@ -2137,6 +2188,24 @@ impl EmeraldNote {
                         self.history.record(self.doc.clone());
                         self.doc.items.push(Arc::new(Item::Stroke(stroke)));
                         println!("MOUSE RELEASE: saved 1-point stroke");
+                    } else if self.straight_line_mode {
+                        // Straight line mode: keep only first and last point for clean straight line
+                        if stroke.points.len() >= 2 {
+                            let start = stroke.points[0];
+                            let end = stroke.points[stroke.points.len() - 1];
+                            let straight_stroke = Stroke {
+                                points: vec![start, end],
+                                color: stroke.color,
+                                id: Uuid::new_v4(),
+                            };
+                            self.history.record(self.doc.clone());
+                            self.doc.items.push(Arc::new(Item::Stroke(straight_stroke)));
+                            println!("MOUSE RELEASE: saved straight line (2 points)");
+                        } else {
+                            self.history.record(self.doc.clone());
+                            self.doc.items.push(Arc::new(Item::Stroke(stroke)));
+                            println!("MOUSE RELEASE: saved {} point stroke", point_count);
+                        }
                     } else {
                         self.history.record(self.doc.clone());
                         self.doc.items.push(Arc::new(Item::Stroke(stroke)));
@@ -2144,6 +2213,9 @@ impl EmeraldNote {
                     }
                 }
                 println!("MOUSE RELEASE: doc.items after={}", self.doc.items.len());
+                // Reset straight line mode
+                self.straight_line_mode = false;
+                self.straight_line_start = None;
             }
             
             // Safety: end stroke if window loses focus or mouse leaves (mouse strokes only)
@@ -2153,10 +2225,26 @@ impl EmeraldNote {
                 // Force-end if mouse left canvas area without proper release
                 if let Some(stroke) = self.mouse_stroke.take() {
                     if !stroke.points.is_empty() {
-                        self.history.record(self.doc.clone());
-                        self.doc.items.push(Arc::new(Item::Stroke(stroke)));
+                        if self.straight_line_mode && stroke.points.len() >= 2 {
+                            // Straight line mode: keep only first and last point
+                            let start = stroke.points[0];
+                            let end = stroke.points[stroke.points.len() - 1];
+                            let straight_stroke = Stroke {
+                                points: vec![start, end],
+                                color: stroke.color,
+                                id: Uuid::new_v4(),
+                            };
+                            self.history.record(self.doc.clone());
+                            self.doc.items.push(Arc::new(Item::Stroke(straight_stroke)));
+                        } else {
+                            self.history.record(self.doc.clone());
+                            self.doc.items.push(Arc::new(Item::Stroke(stroke)));
+                        }
                     }
                 }
+                // Reset straight line mode
+                self.straight_line_mode = false;
+                self.straight_line_start = None;
             }
 
             }

@@ -197,6 +197,20 @@ pub fn read() -> PenState {
     *PEN.lock().unwrap()
 }
 
+/// Get the last known pen hover position (in egui screen coordinates).
+/// Returns None if no pen position is available.
+pub fn last_hover_pos() -> Option<egui::Pos2> {
+    let state = PEN.lock().unwrap();
+    if state.last_tablet.is_some() && state.pressure >= 0.0 {
+        // We don't store hover position separately, but we can approximate
+        // from the last tablet event. Since we don't store it directly,
+        // return None - the app will fall back to pointer position.
+        None
+    } else {
+        None
+    }
+}
+
 /// Start listening for pen events. Call this once, at startup.
 pub fn install() {
     // Disable macOS mouse event coalescing so we receive every pen sample

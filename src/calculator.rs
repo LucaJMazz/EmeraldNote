@@ -19,7 +19,9 @@ pub struct Calculator {
     _dragging: bool,
     _drag_offset: eframe::egui::Vec2,
     /// Request keyboard focus on next frame.
-    request_focus: bool,
+    pub request_focus: bool,
+    /// Clear expression on next open (set when C key pressed).
+    pub clear_on_open: bool,
 }
 
 impl Calculator {
@@ -39,11 +41,19 @@ impl Calculator {
     pub fn show(
         &mut self,
         ctx: &eframe::egui::Context,
-        _viewport: eframe::egui::Rect,
+        viewport: eframe::egui::Rect,
     ) -> Option<String> {
         let mut insert_text = None;
         if !self.visible {
             return None;
+        }
+
+        // Handle clear on open
+        if self.clear_on_open {
+            self.expression.clear();
+            self.result = None;
+            self.error = None;
+            self.clear_on_open = false;
         }
 
         // Handle focus request
@@ -52,15 +62,35 @@ impl Calculator {
             self.request_focus = false;
         }
 
+        // Keep window on screen
+        let mut window_pos = self.pos;
+        if window_pos.x + 320.0 > viewport.max.x {
+            window_pos.x = viewport.max.x - 320.0;
+        }
+        if window_pos.y + 300.0 > viewport.max.y {
+            window_pos.y = viewport.max.y - 300.0;
+        }
+        window_pos.x = window_pos.x.max(viewport.min.x);
+        window_pos.y = window_pos.y.max(viewport.min.y);
+
         eframe::egui::Window::new("Calculator")
             .id(eframe::egui::Id::unique("calculator_window"))
             .collapsible(false)
             .resizable(false)
-            .default_pos(self.pos)
+            .fixed_pos(window_pos)
             .default_width(320.0)
-            .anchor(eframe::egui::Align2::LEFT_TOP, eframe::egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
+
+                // Handle Escape FIRST - close calculator
+                if ui.input(|i| i.key_pressed(eframe::egui::Key::Escape)) {
+                    self.expression.clear();
+                    self.result = None;
+                    self.error = None;
+                    self.visible = false;
+                    return;
+                }
+
                 let mut expr = self.expression.clone();
                 let response = ui.add(
                     eframe::egui::TextEdit::singleline(&mut expr)
@@ -75,11 +105,6 @@ impl Calculator {
                 }
                 if response.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter)) {
                     self.evaluate();
-                }
-                if ui.input(|i| i.key_pressed(eframe::egui::Key::Escape)) {
-                    self.expression.clear();
-                    self.result = None;
-                    self.error = None;
                 }
                 ui.add_space(4.0);
 

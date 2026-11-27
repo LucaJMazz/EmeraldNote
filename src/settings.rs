@@ -246,7 +246,7 @@ impl Action {
             // Cmd+C is reserved for Copy, so the ellipse tool uses Cmd+O.
             Self::ShapeEllipse => Some(Shortcut::new("O", false, false, false, true)),
             Self::ShapeAxes => Some(Shortcut::new("X", false, false, false, true)),
-            Self::Calculator => Some(Shortcut::new("=", false, false, false, true)), // Cmd+=
+            Self::Calculator => Some(Shortcut::new("C", false, false, false, false)), // C (bare)
             Self::Copy => Some(Shortcut::new("C", false, false, false, true)),       // Cmd+C
             Self::Paste => Some(Shortcut::new("V", false, false, false, true)),      // Cmd+V
             Self::Undo => Some(Shortcut::new("Z", false, false, false, true)),       // Cmd+Z
