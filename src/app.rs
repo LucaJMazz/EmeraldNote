@@ -1965,7 +1965,11 @@ impl EmeraldNote {
         // End stroke if pen pressure went to 0, or safety timeout.
         // ONLY applies to pen-sourced strokes (mouse strokes use mouse_stroke).
         if self.current.is_some() {
-            let ended = !stroke_open
+            // Check if the pen was lifted by examining the latest sample pressure.
+            // This detects pen lift more reliably than stroke_open alone.
+            let pen_lifted = samples.last().map_or(false, |s| s.pressure <= 0.01);
+            let ended = pen_lifted
+                || !stroke_open
                 || !pen_recent
                 || now.duration_since(pen.last_tablet.unwrap_or(now)).as_secs_f32() > 0.2;
 
@@ -1989,7 +1993,7 @@ impl EmeraldNote {
                     self.straight_line_mode = false;
                     self.straight_line_start = None;
                 } else {
-                    self.finish_stroke();
+                    self.finish_stroke(ui.ctx());
                 }
             }
         }
@@ -2213,6 +2217,7 @@ impl EmeraldNote {
                     }
                 }
                 println!("MOUSE RELEASE: doc.items after={}", self.doc.items.len());
+                ui.ctx().request_repaint();
                 // Reset straight line mode
                 self.straight_line_mode = false;
                 self.straight_line_start = None;
@@ -2242,6 +2247,7 @@ impl EmeraldNote {
                         }
                     }
                 }
+                ui.ctx().request_repaint();
                 // Reset straight line mode
                 self.straight_line_mode = false;
                 self.straight_line_start = None;
@@ -2376,7 +2382,7 @@ impl EmeraldNote {
                 DragMode::Draw => {
                     // Pen strokes already finished above.
                     if self.tool != Tool::Pen {
-                        self.finish_stroke();
+                        self.finish_stroke(ui.ctx());
                     }
                 }
                 DragMode::Transform => {
@@ -3577,7 +3583,7 @@ impl EmeraldNote {
         });
     }
 
-    fn finish_stroke(&mut self) {
+    fn finish_stroke(&mut self, ctx: &egui::Context) {
         if let Some(stroke) = self.current.take() {
             if stroke.is_empty() {
                 return;
@@ -3585,6 +3591,8 @@ impl EmeraldNote {
             // Remember the document as it was, then add the new stroke.
             self.history.record(self.doc.clone());
             self.doc.items.push(Arc::new(Item::Stroke(stroke)));
+            // Request repaint so the new stroke is immediately visible to selection/eraser.
+            ctx.request_repaint();
         }
     }
 

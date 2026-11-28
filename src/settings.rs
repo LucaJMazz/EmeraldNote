@@ -28,9 +28,11 @@ pub struct Shortcut {
 
 impl Shortcut {
     /// Create a shortcut from a key string and modifier flags.
+    /// The key should be in the format that `egui::Key::from_name` understands
+    /// (e.g. "Space", "Backspace", "Delete", "A", "F1").
     pub fn new(key: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) -> Self {
         Self {
-            key: key.to_uppercase(),
+            key: key.to_string(),
             ctrl,
             shift,
             alt,
@@ -252,7 +254,16 @@ impl Action {
             Self::Undo => Some(Shortcut::new("Z", false, false, false, true)),       // Cmd+Z
             Self::Redo => Some(Shortcut::new("Z", false, true, false, true)),        // Cmd+Shift+Z
             Self::ResetZoom => Some(Shortcut::new("0", false, false, false, true)),  // Cmd+0
-            Self::Delete => Some(Shortcut::new("Delete", false, false, false, false)), // Delete key
+            Self::Delete => {
+                #[cfg(target_os = "macos")]
+                {
+                    Some(Shortcut::new("Backspace", false, false, false, false))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Some(Shortcut::new("Delete", false, false, false, false))
+                }
+            } // Delete/Backspace key
             Self::Pan => Some(Shortcut::new("Space", false, false, false, false)),   // Space (hold)
             Self::Zoom => Some(Shortcut::new("Z", false, false, false, false)),      // Z (hold)
         }
