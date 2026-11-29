@@ -94,6 +94,8 @@ pub enum Tool {
     Eraser,
     /// Pick a colour from whatever is under the pointer.
     Eyedropper,
+    /// Zoom tool: click and drag to zoom in/out (like Photoshop).
+    Zoom,
     /// One of the nine shape tools. The kind is remembered inside the tool so
     /// the toolbar button can stay highlighted while you draw.
     Shape(ShapeKind),
@@ -244,6 +246,8 @@ pub struct EmeraldNote {
     shape_start: Option<Pos2>,
     /// The shape being dragged out right now, drawn as a live preview.
     shape_preview: Option<Shape>,
+    /// Where a zoom drag started, in screen coordinates.
+    zoom_start: Option<Pos2>,
     /// Lasso tool state.
     lasso_points: Vec<Pos2>,           // World coordinates of the lasso loop
     lasso_using_pen: bool,             // True if using real pen
@@ -435,7 +439,7 @@ impl EmeraldNote {
             mouse_stroke: None,
             using_pen: false,
             tool: Tool::Pen,
-            show_brush_panel: true,
+            show_brush_panel: false,
             selected: std::collections::HashSet::new(),
             transform: None,
             group_transform: None,
@@ -446,6 +450,7 @@ impl EmeraldNote {
             editor_rect: None,
             shape_start: None,
             shape_preview: None,
+            zoom_start: None,
             lasso_points: Vec::new(),
             lasso_using_pen: false,
             lasso_last_sample: None,
@@ -502,6 +507,7 @@ impl EmeraldNote {
                         "Click to type, or click a box to edit it",
                     ),
                     (Tool::Eraser, "Eraser", "Delete whole items"),
+                    (Tool::Zoom, "Zoom", "Click and drag to zoom"),
                 ] {
                     if ui
                         .selectable_label(self.tool == tool, name)
@@ -1895,9 +1901,11 @@ impl EmeraldNote {
         let pen_recent = pen.last_tablet.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0);
 
         if self.tool == Tool::Pen && stroke_open {
+            // Don't start or continue a stroke while panning with Space.
+            let panning = space_held && self.tool == Tool::Pen;
+
             // Start stroke if not already started.
-            // Start stroke if not already started.
-            if self.current.is_none() {
+            if self.current.is_none() && !panning {
                 // Only start if pointer is over the canvas (not toolbar/sidebar).
                 if let Some(pos) = response.interact_pointer_pos() {
                     // Check that the press is inside the viewport (canvas area).
@@ -1931,7 +1939,8 @@ impl EmeraldNote {
             }
 
             // Add pending pen samples to the stroke.
-            if let Some(stroke) = &mut self.current {
+            // Pause drawing when panning with Space (but keep stroke alive for resume).
+            if let Some(stroke) = &mut self.current && !panning {
                 if self.straight_line_mode {
                     // Straight line mode: replace all points with start + current end.
                     if let Some(start) = self.straight_line_start {
@@ -2300,6 +2309,12 @@ impl EmeraldNote {
                             self.erase_to(ui.ctx(), pos, viewport);
                         }
                     }
+                    Tool::Zoom => {
+                        self.drag_mode = DragMode::Zoom;
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            self.zoom_start = Some(pos);
+                        }
+                    }
                     Tool::Shape(kind) => {
                         self.drag_mode = DragMode::Shape;
                         if let Some(pos) = response.interact_pointer_pos() {
@@ -2324,8 +2339,14 @@ impl EmeraldNote {
                 match self.drag_mode {
                     DragMode::Pan => self.camera.pan(response.drag_delta()),
                     DragMode::Zoom => {
-                        let factor = (response.drag_delta().x * 0.005).exp();
-                        self.camera.zoom_at(viewport.center(), factor, viewport);
+                        let delta = response.drag_delta();
+                        // Photoshop scrubby zoom: primarily horizontal (right = in, left = out)
+                        // Vertical is inverted (up = in, down = out) with reduced weight
+                        // Screen coords: right=+X, down=+Y → zoom_delta = X - 0.3*Y
+                        let zoom_delta = (delta.x - delta.y * 0.3) * 0.005;
+                        let factor = zoom_delta.exp();
+                        let anchor = self.zoom_start.unwrap_or(viewport.center());
+                        self.camera.zoom_at(anchor, factor, viewport);
                     }
                     DragMode::Transform => {
                         if let Some(pos) = response.interact_pointer_pos() {
@@ -2390,6 +2411,7 @@ impl EmeraldNote {
                     self.group_transform = None;
                 }
                 DragMode::Erase => self.erase_last = None,
+                DragMode::Zoom => self.zoom_start = None,
                 DragMode::Shape => self.finish_shape(),
                 DragMode::BrushSize => {
                     self.settings_dirty = true;
@@ -2431,6 +2453,15 @@ impl EmeraldNote {
             }
         }
 
+        // Click to erase with the Eraser tool (a pure click, not a drag).
+        if self.tool == Tool::Eraser && response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.erase_recorded = false;
+                self.erase_last = None;
+                self.erase_to(ui.ctx(), pos, viewport);
+                self.erase_last = None;
+            }
+        }
 
 
         // Double-clicking text with the Select tool opens it for typing.
@@ -2475,6 +2506,8 @@ impl EmeraldNote {
             CursorIcon::Text
         } else if self.tool == Tool::Eraser && (response.hovered() || response.dragged()) {
             CursorIcon::Crosshair
+        } else if self.tool == Tool::Zoom && (response.hovered() || response.dragged()) {
+            CursorIcon::ZoomIn
         } else if matches!(self.tool, Tool::Shape(_)) && response.hovered() {
             CursorIcon::Crosshair
         } else {

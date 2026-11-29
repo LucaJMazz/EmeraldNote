@@ -143,6 +143,7 @@ pub enum Action {
     ToolText,
     ToolEraser,
     ToolEyedropper,
+    ToolZoom,
     ToolLasso,
     // Brush
     BrushSmaller,
@@ -170,12 +171,13 @@ pub enum Action {
 
 impl Action {
     /// All actions, in a logical order for the settings UI.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::ToolPen,
         Self::ToolSelect,
         Self::ToolText,
         Self::ToolEraser,
         Self::ToolEyedropper,
+        Self::ToolZoom,
         Self::BrushSmaller,
         Self::BrushBigger,
         Self::ShapeLine,
@@ -205,6 +207,7 @@ impl Action {
             Self::ToolText => "Text tool",
             Self::ToolEraser => "Eraser tool",
             Self::ToolEyedropper => "Eyedropper tool (hold)",
+            Self::ToolZoom => "Zoom tool (click+drag)",
             Self::ToolLasso => "Lasso tool",
             Self::BrushSmaller => "Brush size down",
             Self::BrushBigger => "Brush size up",
@@ -236,6 +239,7 @@ impl Action {
             Self::ToolText => Some(Shortcut::new("T", false, false, false, true)), // Cmd+T
             Self::ToolEraser => Some(Shortcut::new("E", false, false, false, true)), // Cmd+E
             Self::ToolEyedropper => Some(Shortcut::new("I", false, false, false, false)), // I (hold)
+            Self::ToolZoom => Some(Shortcut::new("Z", false, false, false, false)), // Z (bare)
             Self::ToolLasso => Some(Shortcut::new("L", false, false, false, true)), // Cmd+L
             Self::BrushSmaller => Some(Shortcut::new("[", false, false, false, false)), // [
             Self::BrushBigger => Some(Shortcut::new("]", false, false, false, false)), // ]
@@ -279,6 +283,7 @@ impl Action {
             Self::ToolText => Some(Tool::Text),
             Self::ToolEraser => Some(Tool::Eraser),
             Self::ToolEyedropper => Some(Tool::Eyedropper),
+            Self::ToolZoom => Some(Tool::Zoom),
             Self::ToolLasso => None, // Removed: Lasso is now part of Select tool
             Self::ShapeLine => Some(Tool::Shape(ShapeKind::Line)),
             Self::ShapeDashedLine => Some(Tool::Shape(ShapeKind::DashedLine)),
