@@ -280,6 +280,10 @@ pub struct EmeraldNote {
     calculator: Calculator,
     /// Context menu state for right-clicking items.
     context_menu: Option<ContextMenuState>,
+    /// Toast error message to show to user.
+    toast: Option<String>,
+    /// Toast timer.
+    toast_timer: Option<std::time::Instant>,
     /// Cached textures for images: path -> handle.
     ///
     /// We keep the `TextureHandle` itself, not just its ID, because egui frees
@@ -469,6 +473,8 @@ impl EmeraldNote {
             last_settings_save: std::time::Instant::now(),
             calculator: Calculator::default(),
             context_menu: None,
+            toast: None,
+            toast_timer: None,
             image_textures: std::collections::HashMap::new(),
             image_pixels: std::collections::HashMap::new(),
             debug_pen: false,
@@ -491,6 +497,21 @@ impl EmeraldNote {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top_bar").show(ui, |ui| {
+            // Show toast if active
+            if let Some(ref toast) = self.toast {
+                if let Some(timer) = self.toast_timer {
+                    if timer.elapsed().as_secs_f32() < 4.0 {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.colored_label(egui::Color32::from_rgb(255, 100, 100), toast);
+                        });
+                    } else {
+                        self.toast = None;
+                        self.toast_timer = None;
+                    }
+                }
+            }
             ui.add_space(8.0);
             // `horizontal_wrapped` lets the bar spill onto a second line
             // instead of hiding buttons when the window is narrow.
@@ -656,8 +677,14 @@ impl EmeraldNote {
                                 }
                                 self.sidebar.dirty = true;
                             }
-                            Err(e) => eprintln!("Failed to open PDF: {}", e),
+                            Err(e) => {
+                                self.toast = Some(format!("Failed to open PDF: {}", e));
+                                self.toast_timer = Some(std::time::Instant::now());
+                            }
                         }
+                    } else {
+                        self.toast = Some("No folder selected".to_string());
+                        self.toast_timer = Some(std::time::Instant::now());
                     }
                 }
             });

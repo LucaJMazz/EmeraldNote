@@ -52,14 +52,32 @@ pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Vec<Item>, Str
     let mut page_idx = 0;
 
     // Collect rendered page images in order.
-    loop {
-        let page_filename = format!("page-{:03}.png", page_idx + 1);
-        let page_path = tmp_dir.join(&page_filename);
+    // pdftoppm uses different naming patterns: page-1.png, page-001.png, etc.
+    // PDF is rendered at 150 DPI. Page coordinates are in points (72 DPI).
+    // Convert: pixel * (72/150) = pixel * 0.48
+    const PX_TO_PT: f32 = 72.0 / 150.0;
 
-        if !page_path.exists() {
-            // Try alternative naming (pdftoppm may use different numbering)
-            break;
+    loop {
+        // Try multiple naming patterns (pdftoppm varies by version)
+        let patterns = [
+            format!("page-{}.png", page_idx + 1),      // page-1.png (most common)
+            format!("page-{:03}.png", page_idx + 1),   // page-001.png
+            format!("page-{:04}.png", page_idx + 1),   // page-0001.png
+        ];
+
+        let mut page_path = None;
+        for pattern in &patterns {
+            let p = tmp_dir.join(pattern);
+            if p.exists() {
+                page_path = Some(p);
+                break;
+            }
         }
+
+        let page_path = match page_path {
+            Some(p) => p,
+            None => break, // No more pages
+        };
 
         // Copy to assets folder with unique name.
         let filename = format!("pdf_p{}_{}.png", page_idx, uuid::Uuid::new_v4());
@@ -75,13 +93,18 @@ pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Vec<Item>, Str
         let width = rgba_image_width(&image);
         let height = rgba_image_height(&image);
 
+        // Convert pixel dimensions to page points (72 DPI).
+        let width_pt = width as f32 * PX_TO_PT;
+        let height_pt = height as f32 * PX_TO_PT;
+
         // Create image item.
         let relative_path = format!("{}/assets/{}", folder_id, filename);
         let pos = Pos2::new(start_pos.x, start_pos.y + y_offset);
-        let image_item = Image::new(relative_path, pos, width as f32, height as f32);
+        let image_item = Image::new(relative_path, pos, width_pt, height_pt);
 
         items.push(Item::Image(image_item));
-        y_offset += height as f32 + 20.0; // Add 20pt gap between pages
+        // No gap: next page starts exactly where this one ends.
+        y_offset += height_pt;
         page_idx += 1;
     }
 
@@ -97,7 +120,9 @@ pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Vec<Item>, Str
 
 /// Open a file picker dialog using AppleScript on macOS.
 fn pick_file_with_applescript() -> Option<PathBuf> {
-    let script = r#"tell application "System Events"
+    // Use Finder instead of System Events - more reliable on macOS
+    let script = r#"tell application "Finder"
+        activate
         set filePath to choose file with prompt "Select a PDF file" of type {"pdf"}
         return POSIX path of filePath
     end tell"#;
@@ -105,8 +130,12 @@ fn pick_file_with_applescript() -> Option<PathBuf> {
     let output = std::process::Command::new("osascript")
         .arg("-e")
         .arg(script)
-        .output()
-        .ok()?;
+        .output();
+
+    let output = match output {
+        Ok(o) => o,
+        Err(_) => return None,
+    };
 
     if !output.status.success() {
         return None;
