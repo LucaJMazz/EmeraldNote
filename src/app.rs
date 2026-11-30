@@ -2125,7 +2125,7 @@ impl EmeraldNote {
                 let pointer_pos = response.interact_pointer_pos().or_else(|| input.pointer.hover_pos());
                 let pointer_over_canvas = pointer_pos.map(|pos| viewport.contains(pos)).unwrap_or(false);
                 
-                if primary_pressed && pointer_over_canvas && self.mouse_stroke.is_none() {
+                if primary_pressed && pointer_over_canvas && self.mouse_stroke.is_none() && !space_held {
                     // Check if Shift is held -> straight line mode
                     let straight_line = input.modifiers.shift;
                     let straight_line_start = if straight_line {
@@ -2211,6 +2211,32 @@ impl EmeraldNote {
                         }
                     }
                 }
+            }
+            
+            // If Space is pressed mid-stroke, end the stroke and let panning take over.
+            if self.mouse_stroke.is_some() && space_held {
+                if let Some(stroke) = self.mouse_stroke.take() {
+                    let point_count = stroke.points.len();
+                    if point_count > 1 || (point_count == 1 && !self.straight_line_mode) {
+                        if self.straight_line_mode && stroke.points.len() >= 2 {
+                            // Straight line mode: keep only first and last point for clean straight line
+                            let start = stroke.points[0];
+                            let end = stroke.points[stroke.points.len() - 1];
+                            let straight_stroke = Stroke {
+                                points: vec![start, end],
+                                color: stroke.color,
+                                id: Uuid::new_v4(),
+                            };
+                            self.history.record(self.doc.clone());
+                            self.doc.items.push(Arc::new(Item::Stroke(straight_stroke)));
+                        } else {
+                            self.history.record(self.doc.clone());
+                            self.doc.items.push(Arc::new(Item::Stroke(stroke)));
+                        }
+                    }
+                }
+                self.straight_line_mode = false;
+                self.straight_line_start = None;
             }
             
             // Only end stroke for mouse-sourced strokes on release
