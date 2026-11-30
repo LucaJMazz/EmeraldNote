@@ -203,6 +203,7 @@ struct TextEditState {
     width: f32,
     font_size: f32,
     text: String,
+    color: Color32,
     /// The UUID of the text box being edited.
     id: Option<uuid::Uuid>,
     /// True if this edit session created the box.
@@ -3441,6 +3442,7 @@ impl EmeraldNote {
             width: draft.width,
             font_size: draft.font_size,
             text: draft.text,
+            color: draft.color,
             id: None,
             created: false,
             recorded: false,
@@ -3460,6 +3462,7 @@ impl EmeraldNote {
         let width = text.width;
         let font_size = text.font_size;
         let content = text.text.clone();
+        let color = text.color;
 
         self.cancel_drag();
         self.selected.clear();
@@ -3468,6 +3471,7 @@ impl EmeraldNote {
             width,
             font_size,
             text: content,
+            color,
             id: Some(id),
             created: false,
             recorded: false,
@@ -3510,7 +3514,7 @@ impl EmeraldNote {
                 width: edit.width,
                 text: text.clone(),
                 font_size: edit.font_size,
-                color: self.settings.primary_color,
+                color: edit.color,
                 id: Uuid::new_v4(),
             })));
             edit.id = Some(Uuid::new_v4());
@@ -3571,6 +3575,7 @@ impl EmeraldNote {
                     let output = egui::TextEdit::multiline(&mut edit.text)
                         .id_salt("emerald_text_edit")
                         .font(font)
+                        .text_color(edit.color)
                         .desired_width(wrap)
                         .desired_rows(1)
                         .frame(egui::Frame::NONE)
