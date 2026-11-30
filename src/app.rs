@@ -108,6 +108,7 @@ enum ColorPickerTarget {
     Secondary,
     PageColour,
     LineColour,
+    Text,
 }
 
 /// Where a stroke came from: Pen (tablet) or Mouse/trackpad.
@@ -618,6 +619,56 @@ impl EmeraldNote {
                     }
                 });
                 ui.separator();
+
+                // Text color button
+                if ui
+                    .button("Text Color")
+                    .on_hover_text("Set color for selected text or new text")
+                    .clicked()
+                {
+                    self.color_picker_target = ColorPickerTarget::Text;
+                    self.open_color_picker_for_selected();
+                }
+                ui.separator();
+
+                // Font size control
+                ui.label("Size");
+                if let Some(edit) = &mut self.editing {
+                    ui.add(egui::DragValue::new(&mut edit.font_size)
+                        .speed(0.5)
+                        .range(8.0..=144.0)
+                        .suffix("pt"));
+                } else if !self.selected.is_empty() {
+                    // Show size control for selected text boxes
+                    let mut size = 0.0;
+                    let mut first = true;
+                    for item in &self.doc.items {
+                        if self.selected.contains(&item.id()) {
+                            if let Item::Text(text) = &**item {
+                                if first {
+                                    size = text.font_size;
+                                    first = false;
+                                }
+                            }
+                        }
+                    }
+                    let mut new_size = size;
+                    if ui.add(egui::DragValue::new(&mut new_size)
+                        .speed(0.5)
+                        .range(8.0..=144.0)
+                        .suffix("pt"))
+                        .changed() {
+                        for item in &mut self.doc.items {
+                            if self.selected.contains(&item.id()) {
+                                if let Item::Text(text) = Arc::make_mut(item) {
+                                    text.font_size = new_size;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ui.separator();
                 ui.label("Shapes");
                 for kind in ShapeKind::ALL {
                     if ui
@@ -785,6 +836,19 @@ impl EmeraldNote {
                     ColorPickerTarget::Secondary => self.settings.secondary_color,
                     ColorPickerTarget::PageColour => self.paper.background,
                     ColorPickerTarget::LineColour => self.paper.line_color,
+                    ColorPickerTarget::Text => {
+                        if self.editing.is_some() {
+                            self.editing.as_ref().unwrap().color
+                        } else if let Some(item) = self.doc.items.iter().find(|item| self.selected.contains(&item.id())) {
+                            if let Item::Text(text) = &**item {
+                                text.color
+                            } else {
+                                self.settings.primary_color
+                            }
+                        } else {
+                            self.settings.primary_color
+                        }
+                    }
                 };
 
                 // Current vs new color preview
@@ -1171,6 +1235,19 @@ impl EmeraldNote {
             ColorPickerTarget::Secondary => self.settings.secondary_color,
             ColorPickerTarget::PageColour => self.paper.background,
             ColorPickerTarget::LineColour => self.paper.line_color,
+            ColorPickerTarget::Text => {
+                if self.editing.is_some() {
+                    self.editing.as_ref().unwrap().color
+                } else if let Some(item) = self.doc.items.iter().find(|item| self.selected.contains(&item.id())) {
+                    if let Item::Text(text) = &**item {
+                        text.color
+                    } else {
+                        self.settings.primary_color
+                    }
+                } else {
+                    self.settings.primary_color
+                }
+            }
         };
 
         // Clone custom swatches to avoid borrow issues
@@ -1245,6 +1322,19 @@ impl EmeraldNote {
             ColorPickerTarget::Secondary => self.settings.secondary_color,
             ColorPickerTarget::PageColour => self.paper.background,
             ColorPickerTarget::LineColour => self.paper.line_color,
+            ColorPickerTarget::Text => {
+                if self.editing.is_some() {
+                    self.editing.as_ref().unwrap().color
+                } else if let Some(item) = self.doc.items.iter().find(|item| self.selected.contains(&item.id())) {
+                    if let Item::Text(text) = &**item {
+                        text.color
+                    } else {
+                        self.settings.primary_color
+                    }
+                } else {
+                    self.settings.primary_color
+                }
+            }
         };
         if ui.button("+ Add current color to swatches").clicked() {
             self.settings.add_custom_swatch(target_color);
@@ -1263,6 +1353,19 @@ impl EmeraldNote {
             ColorPickerTarget::Secondary => self.settings.secondary_color,
             ColorPickerTarget::PageColour => self.paper.background,
             ColorPickerTarget::LineColour => self.paper.line_color,
+            ColorPickerTarget::Text => {
+                if self.editing.is_some() {
+                    self.editing.as_ref().unwrap().color
+                } else if let Some(item) = self.doc.items.iter().find(|item| self.selected.contains(&item.id())) {
+                    if let Item::Text(text) = &**item {
+                        text.color
+                    } else {
+                        self.settings.primary_color
+                    }
+                } else {
+                    self.settings.primary_color
+                }
+            }
         };
 
         // Clone the colors to avoid borrow issues
@@ -1349,6 +1452,21 @@ impl EmeraldNote {
             ColorPickerTarget::Secondary => self.settings.secondary_color = color,
             ColorPickerTarget::PageColour => self.paper.background = color,
             ColorPickerTarget::LineColour => self.paper.line_color = color,
+            ColorPickerTarget::Text => {
+                // Apply live color to selected text boxes and/or current edit
+                if self.editing.is_some() {
+                    if let Some(edit) = &mut self.editing {
+                        edit.color = color;
+                    }
+                }
+                for item in &mut self.doc.items {
+                    if self.selected.contains(&item.id()) {
+                        if let Item::Text(text) = Arc::make_mut(item) {
+                            text.color = color;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1374,6 +1492,21 @@ impl EmeraldNote {
             }
             ColorPickerTarget::LineColour => {
                 self.paper.line_color = color;
+            }
+            ColorPickerTarget::Text => {
+                // Apply color to selected text boxes and/or current edit
+                if self.editing.is_some() {
+                    if let Some(edit) = &mut self.editing {
+                        edit.color = color;
+                    }
+                }
+                for item in &mut self.doc.items {
+                    if self.selected.contains(&item.id()) {
+                        if let Item::Text(text) = Arc::make_mut(item) {
+                            text.color = color;
+                        }
+                    }
+                }
             }
         }
         self.settings.add_recent_color(color);
@@ -1527,6 +1660,20 @@ impl EmeraldNote {
                 ColorPickerTarget::Secondary => self.settings.secondary_color = color,
                 ColorPickerTarget::PageColour => self.paper.background = color,
                 ColorPickerTarget::LineColour => self.paper.line_color = color,
+                ColorPickerTarget::Text => {
+                    if self.editing.is_some() {
+                        if let Some(edit) = &mut self.editing {
+                            edit.color = color;
+                        }
+                    }
+                    for item in &mut self.doc.items {
+                        if self.selected.contains(&item.id()) {
+                            if let Item::Text(text) = Arc::make_mut(item) {
+                                text.color = color;
+                            }
+                        }
+                    }
+                }
             }
             self.settings.add_recent_color(color);
             // Update picker state to match
@@ -2505,6 +2652,13 @@ impl EmeraldNote {
                 self.erase_last = None;
                 self.erase_to(ui.ctx(), pos, viewport);
                 self.erase_last = None;
+            }
+        }
+
+        // Click to edit text with the Text tool (a pure click, not a drag).
+        if self.tool == Tool::Text && response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.text_tool_click(ui.ctx(), pos, viewport);
             }
         }
 
@@ -3534,16 +3688,16 @@ impl EmeraldNote {
             // First real character of a new box: remember the page before it
             // existed, then add it.
             self.history.record(self.doc.clone());
-            let _index = self.doc.items.len();
+            let new_id = Uuid::new_v4();
             self.doc.items.push(Arc::new(Item::Text(TextBox {
                 pos: edit.pos,
                 width: edit.width,
                 text: text.clone(),
                 font_size: edit.font_size,
                 color: edit.color,
-                id: Uuid::new_v4(),
+                id: new_id,
             })));
-            edit.id = Some(Uuid::new_v4());
+            edit.id = Some(new_id);
             edit.created = true;
             edit.recorded = true;
         }
