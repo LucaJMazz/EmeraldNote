@@ -242,17 +242,12 @@ pub fn install() {
         let kind = event.r#type();
         let subtype = event.subtype();
 
-        // DEBUG: Print all mouse/tablet events
-        if kind.0 != 0 {
-            println!("NSEVENT: type={} subtype={} is_tablet_point={}", kind.0, subtype.0, 
-                kind == NSEventType::TabletPoint || subtype == NSEventSubtype::TabletPoint);
-        }
-
         // A "tablet point" is one pen sample: position + pressure + tilt.
-        // macOS sends it either as its own event type or as a mouse event
-        // whose subtype says "tablet".
-        // Only actual tablet events (not mouse echoes) are tablet points.
-        let is_tablet_point = kind == NSEventType::TabletPoint;
+        // macOS sends it either as its own event type (TabletPoint) or as a mouse event
+        // whose subtype says "tablet" (LeftMouseDragged with TabletPoint subtype).
+        // Handle BOTH cases.
+        let is_tablet_point = kind == NSEventType::TabletPoint 
+            || subtype == NSEventSubtype::TabletPoint;
 
         if is_tablet_point {
             let tilt = event.tilt();
@@ -274,12 +269,6 @@ pub fn install() {
                 state.last_tablet = Some(now);
                 state.event_type = kind.0 as u64;
                 state.event_subtype = subtype.0;
-                if first_ever {
-                    println!(
-                        "First tablet event: type {} subtype {} pressure {:.2}",
-                        kind.0, subtype.0, pressure
-                    );
-                }
             }
 
             // Stroke lifecycle: open when pressure rises from 0, close when it returns to 0.
@@ -346,11 +335,6 @@ pub fn install() {
 
     // SAFETY: the mask is valid and the block has the required signature.
     let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
-
-    println!(
-        "Pen bridge installed: listening for macOS tablet events (monitor active: {}).",
-        token.is_some()
-    );
 
     // The monitor has to stay alive for as long as the app runs. We never
     // remove it, so we deliberately "forget" these two values instead of
