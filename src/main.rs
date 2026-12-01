@@ -9,6 +9,7 @@ pub mod app;
 pub mod calculator;
 pub mod canvas;
 pub mod document;
+pub mod fonts;
 pub mod image_item;
 pub mod ink;
 pub mod paper;
@@ -23,6 +24,7 @@ pub mod storage;
 pub mod text;
 
 use app::EmeraldNote;
+use fonts::load_fonts;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -36,6 +38,9 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Emerald Note",
         options,
-        Box::new(|cc| Ok(Box::new(EmeraldNote::new(cc)))),
+        Box::new(|cc| {
+            cc.egui_ctx.set_fonts(load_fonts());
+            Ok(Box::new(EmeraldNote::new(cc)))
+        }),
     )
 }

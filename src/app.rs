@@ -16,6 +16,7 @@ use eframe::egui::{
 use crate::calculator::Calculator;
 use crate::canvas::Camera;
 use crate::document::{Document, History, Item};
+use crate::fonts::TextFontFamily;
 use crate::image_item::Image;
 use image::ImageReader;
 use crate::ink::{InkPoint, Stroke};
@@ -203,6 +204,7 @@ struct TextEditState {
     pos: Pos2,
     width: f32,
     font_size: f32,
+    font_family: TextFontFamily,
     text: String,
     color: Color32,
     /// The UUID of the text box being edited.
@@ -662,6 +664,53 @@ impl EmeraldNote {
                             if self.selected.contains(&item.id()) {
                                 if let Item::Text(text) = Arc::make_mut(item) {
                                     text.font_size = new_size;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ui.separator();
+
+                // Font family selector
+                ui.label("Font");
+                let current_family = if let Some(edit) = &self.editing {
+                    edit.font_family
+                } else if !self.selected.is_empty() {
+                    // Show first selected text box's font
+                    let mut family = TextFontFamily::Sans;
+                    let mut first = true;
+                    for item in &self.doc.items {
+                        if self.selected.contains(&item.id()) {
+                            if let Item::Text(text) = &**item {
+                                if first {
+                                    family = text.font_family;
+                                    first = false;
+                                }
+                            }
+                        }
+                    }
+                    family
+                } else {
+                    TextFontFamily::Sans
+                };
+                let mut new_family = current_family;
+                egui::ComboBox::from_id_salt("font_family")
+                    .selected_text(current_family.name())
+                    .show_ui(ui, |ui| {
+                        for family in TextFontFamily::ALL {
+                            ui.selectable_value(&mut new_family, family, family.name());
+                        }
+                    });
+                // Apply font family change
+                if new_family != current_family {
+                    if let Some(edit) = &mut self.editing {
+                        edit.font_family = new_family;
+                    } else if !self.selected.is_empty() {
+                        for item in &mut self.doc.items {
+                            if self.selected.contains(&item.id()) {
+                                if let Item::Text(text) = Arc::make_mut(item) {
+                                    text.font_family = new_family;
                                 }
                             }
                         }
@@ -3030,6 +3079,7 @@ impl EmeraldNote {
                     width: new_width,
                     text: text.clone(),
                     font_size: new_font,
+                    font_family: TextFontFamily::Sans,
                     color: eframe::egui::Color32::PLACEHOLDER,
                     id: Uuid::new_v4(),
                 };
@@ -3277,6 +3327,7 @@ impl EmeraldNote {
                         width: new_width,
                         text: text.clone(),
                         font_size: new_font,
+                        font_family: TextFontFamily::Sans,
                         color: eframe::egui::Color32::PLACEHOLDER,
                         id: Uuid::new_v4(),
                     };
@@ -3621,6 +3672,7 @@ impl EmeraldNote {
             pos: draft.pos,
             width: draft.width,
             font_size: draft.font_size,
+            font_family: draft.font_family,
             text: draft.text,
             color: draft.color,
             id: None,
@@ -3641,6 +3693,7 @@ impl EmeraldNote {
         let pos = text.pos;
         let width = text.width;
         let font_size = text.font_size;
+        let font_family = text.font_family;
         let content = text.text.clone();
         let color = text.color;
 
@@ -3650,6 +3703,7 @@ impl EmeraldNote {
             pos,
             width,
             font_size,
+            font_family,
             text: content,
             color,
             id: Some(id),
@@ -3694,6 +3748,7 @@ impl EmeraldNote {
                 width: edit.width,
                 text: text.clone(),
                 font_size: edit.font_size,
+                font_family: edit.font_family,
                 color: edit.color,
                 id: new_id,
             })));
@@ -3744,7 +3799,7 @@ impl EmeraldNote {
                 .camera
                 .world_to_screen(edit.pos + egui::vec2(PADDING, PADDING), viewport);
             let wrap = (edit.width - 2.0 * PADDING).max(16.0) * zoom;
-            let font = egui::FontId::proportional((edit.font_size * zoom).max(1.0));
+            let font = edit.font_family.font_id_safe((edit.font_size * zoom).max(1.0));
 
             let area = egui::Area::new(egui::Id::unique("emerald_text_editor"))
                 .order(egui::Order::Foreground)
@@ -4817,6 +4872,7 @@ impl eframe::App for EmeraldNote {
                     width: edit.width,
                     text: edit.text.clone(),
                     font_size: edit.font_size,
+                    font_family: edit.font_family,
                     color: eframe::egui::Color32::PLACEHOLDER,
                     id: Uuid::new_v4(),
                 };
@@ -4934,6 +4990,7 @@ impl eframe::App for EmeraldNote {
                     width: text_box.width,
                     text: insert_text,
                     font_size: text_box.font_size,
+                    font_family: text_box.font_family,
                     color: self.settings.primary_color,
                     id: Uuid::new_v4(),
                 })));

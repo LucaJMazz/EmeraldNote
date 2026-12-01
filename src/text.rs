@@ -10,6 +10,7 @@
 
 use eframe::egui::{self, Color32, FontId, Painter, Pos2, Rect, Vec2};
 use crate::canvas::Camera;
+use crate::fonts::TextFontFamily;
 use crate::serde_helpers::{deserialize_color32, deserialize_pos2, serialize_color32, serialize_pos2};
 use uuid::Uuid;
 
@@ -29,6 +30,9 @@ pub struct TextBox {
     pub text: String,
     /// Font size, in page units.
     pub font_size: f32,
+    /// Font family.
+    #[serde(default)]
+    pub font_family: TextFontFamily,
     /// Color of this text (stored when text box is created).
     #[serde(default = "default_text_color", serialize_with = "serialize_color32", deserialize_with = "deserialize_color32")]
     pub color: Color32,
@@ -49,13 +53,14 @@ impl TextBox {
             width: 320.0,
             text: String::new(),
             font_size: 22.0,
+            font_family: TextFontFamily::default(),
             color: default_text_color(),
             id: Uuid::new_v4(),
         }
     }
 
     pub fn font(&self, zoom: f32) -> FontId {
-        FontId::proportional((self.font_size * zoom).max(1.0))
+        self.font_family.font_id_safe(self.font_size * zoom)
     }
 
     /// The width available for letters, in page units.
@@ -71,7 +76,7 @@ impl TextBox {
         let galley = ctx.fonts_mut(|fonts| {
             fonts.layout(
                 self.text.clone(),
-                FontId::proportional(self.font_size),
+                self.font_family.font_id_safe(self.font_size),
                 Color32::PLACEHOLDER,
                 self.inner_width(),
             )

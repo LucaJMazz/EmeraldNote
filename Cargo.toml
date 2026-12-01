@@ -13,6 +13,10 @@ path = "src/main.rs"
 # The "serde" feature enables serialization of egui types (Pos2, Vec2, Rect, Color32, etc.)
 eframe = { version = "0.37.0", features = ["serde"] }
 
+# The font parser used inside egui/epaint. We use the exact same version so we
+# can check a font file before handing it to egui (which panics on bad fonts).
+skrifa = { version = "0.44.0", default-features = false, features = ["std", "autohint_shaping"] }
+
 # Serialization: serde for the trait, serde_json for reading/writing JSON files.
 serde = { version = "1.0.215", features = ["derive"] }
 serde_json = "1.0.133"
