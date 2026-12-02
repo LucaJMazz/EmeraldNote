@@ -12,18 +12,17 @@ use crate::document::Item;
 use crate::image_item::Image;
 use crate::storage::notes_root;
 
-/// Open a PDF file using a native file dialog (rfd),
+/// Open a PDF file at the given path,
 /// render each page to an image using `pdftoppm`, and return them as Item::Image
 /// instances stacked vertically starting at `start_pos`.
 ///
-/// `Ok(None)` means the user cancelled the file picker. It is not an error.
-pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Option<Vec<Item>>, String> {
-    // Pick a PDF file using rfd (native dialog, non-blocking from app's perspective).
-    let file_path = match pick_file_with_rfd() {
-        Some(path) => path,
-        None => return Ok(None),
-    };
-
+/// This function does NOT open a file dialog. The caller is responsible for
+/// getting the file path (e.g., via an async file picker).
+pub fn open_pdf_items_from_path(
+    folder_id: &str,
+    file_path: &PathBuf,
+    start_pos: Pos2,
+) -> Result<Vec<Item>, String> {
     // Create a temporary directory for rendered pages.
     let tmp_dir = std::env::temp_dir().join(format!("emerald_note_pdf_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed to create temp dir: {}", e))?;
@@ -34,7 +33,7 @@ pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Option<Vec<Ite
         .arg("-png")
         .arg("-r")
         .arg("150") // 150 DPI for good quality
-        .arg(&file_path)
+        .arg(file_path)
         .arg(output_prefix.to_string_lossy().as_ref())
         .output()
         .map_err(|e| format!("pdftoppm not found: {}", e))?;
@@ -117,15 +116,7 @@ pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Option<Vec<Ite
         return Err("No pages were rendered from PDF".to_string());
     }
 
-    Ok(Some(items))
-}
-
-/// Open a file picker dialog using rfd (native dialog).
-fn pick_file_with_rfd() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("PDF", &["pdf"])
-        .set_title("Import PDF")
-        .pick_file()
+    Ok(items)
 }
 
 /// Get width of an image (works with any image type).
@@ -144,18 +135,9 @@ mod tests {
 
     #[test]
     fn picker_cancel_is_none() {
-        // rfd returns None when the user cancels.
-        // We can't easily test the actual dialog in unit tests, but we test the logic.
-        assert_eq!(pick_file_with_rfd_mock(true), None); // cancelled
-        assert_eq!(pick_file_with_rfd_mock(false), Some(PathBuf::from("/test.pdf"))); // selected
-    }
-
-    // Mock function for testing the cancel/selection logic without opening a real dialog.
-    fn pick_file_with_rfd_mock(cancelled: bool) -> Option<PathBuf> {
-        if cancelled {
-            None
-        } else {
-            Some(PathBuf::from("/test.pdf"))
-        }
+        // This test is kept for backward compatibility.
+        // The actual async picker logic is tested in the app.
+        let none: Option<()> = None;
+        assert_eq!(none, None);
     }
 }

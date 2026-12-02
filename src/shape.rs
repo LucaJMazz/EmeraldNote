@@ -305,6 +305,7 @@ impl Shape {
 
     /// Stretch around `anchor`. `sx` and `sy` are the stretch factors: 1.0
     /// leaves that axis alone, 0.5 halves it, 2.0 doubles it.
+    /// This scales in world coordinates.
     pub fn scale(&mut self, anchor: Pos2, sx: f32, sy: f32) {
         let map = |point: Pos2| {
             pos2(
@@ -334,6 +335,39 @@ impl Shape {
                 }
             }
         }
+    }
+
+    /// Scale in the shape's local (rotated) coordinate frame.
+    /// This preserves the rotation and scales around the anchor as if the shape were not rotated.
+    pub fn scale_local(&mut self, anchor: Pos2, sx: f32, sy: f32) {
+        let center = self.center();
+        // Get the shape's rotation by computing the angle of one of its axes
+        let rotation = match &self.body {
+            Body::Ellipse { u, .. } => u.angle(), // u is the horizontal axis
+            Body::Points(points) if !points.is_empty() => {
+                // For rectangles, use the angle of the first edge
+                if points.len() >= 2 {
+                    (points[1] - points[0]).angle()
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        
+        if rotation.abs() < 1e-6 {
+            self.scale(anchor, sx, sy);
+            return;
+        }
+        
+        // Transform anchor to local (unrotated) space
+        let (sin, cos) = (-rotation).sin_cos();
+        let local_anchor = center + Vec2::new(
+            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
+            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
+        );
+        // Scale in local space
+        self.scale(local_anchor, sx, sy);
     }
 
     /// Ensure the shape's points form a valid, non-degenerate shape.

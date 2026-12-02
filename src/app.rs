@@ -6,7 +6,8 @@
 //! After that the Select tool can move it, resize it with the square handles,
 //! rotate it with the round knob, or delete it with the Delete key.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use eframe::egui::{
@@ -22,7 +23,7 @@ use crate::image_item::Image;
 use image::ImageReader;
 use crate::ink::{InkPoint, Stroke};
 use crate::paper::{self, Paper};
-use crate::pdf::open_pdf_items;
+use crate::pdf::open_pdf_items_from_path;
 use crate::pen;
 use crate::select::{self, Handle};
 use crate::settings::{Action, Settings, shortcut_held, shortcut_held_allow_shift, shortcut_pressed};
@@ -404,6 +405,28 @@ pub struct EmeraldNote {
     /// True on a frame where the shortcut editor handled the keyboard. It
     /// stops the same key press from also running an app shortcut.
     shortcut_capture_frame: bool,
+
+    /// State for async file pickers (PDF, Image, etc.).
+    /// Uses a channel to receive the picked file path from a background task.
+    file_picker: Option<FilePickerState>,
+}
+
+/// Which kind of file picker is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilePickerKind {
+    Pdf,
+    Image,
+}
+
+/// State for an async file picker.
+struct FilePickerState {
+    kind: FilePickerKind,
+    /// Channel receiver for the picked file path.
+    receiver: mpsc::Receiver<Option<PathBuf>>,
+    /// The folder ID at the time the picker was opened (for PDF import).
+    folder_id: String,
+    /// The position where the imported items should be placed.
+    start_pos: Pos2,
 }
 
 /// Context menu state for right-clicking anywhere on the canvas.
@@ -578,6 +601,7 @@ impl EmeraldNote {
             color_picker_target: ColorPickerTarget::Primary,
             color_picker_snapshot: None,
             shortcut_capture_frame: false,
+            file_picker: None,
         }
     }
 
@@ -756,12 +780,12 @@ impl EmeraldNote {
                             // Import PDF
                             if self.tool_button(ui, "Import PDF", icons::import_pdf, icon_size, tool_button_size,
                                 false, self.tooltip_for_action(Action::ImportPdf)) {
-                                self.import_pdf();
+                                self.request_pdf_picker(ui.ctx());
                             }
                             // Import Image (new)
                             if self.tool_button(ui, "Import Image", icons::import_image, icon_size, tool_button_size,
                                 false, self.tooltip_for_action(Action::ImportImage)) {
-                                self.open_image_picker();
+                                self.request_image_picker(ui.ctx());
                             }
 
                             ui.add_space(8.0);
@@ -1185,62 +1209,129 @@ impl EmeraldNote {
         ui.label("Reset zoom").on_hover_text(reset_tip);
     }
 
-    /// Import PDF pages; cancelling the picker is a silent no-op.
-    fn import_pdf(&mut self) {
+    /// Request opening the PDF file picker (runs on background thread).
+    /// Returns immediately; the result is processed in `check_file_picker`.
+    fn request_pdf_picker(&mut self, ctx: &egui::Context) {
+        // Ignore if a picker is already open.
+        if self.file_picker.is_some() {
+            return;
+        }
         let Some(folder_id) = self.current_folder_id.clone() else {
             self.toast = Some("No folder selected".to_string());
             self.toast_timer = Some(std::time::Instant::now());
             return;
         };
-        let center = self.camera.center;
-        match open_pdf_items(&folder_id, center) {
-            Ok(Some(items)) => {
-                self.history.record(self.doc.clone());
-                for item in items {
-                    self.doc.items.push(Arc::new(item));
-                }
-                self.sidebar.dirty = true;
-            }
-            Ok(None) => {
-                // User cancelled the file picker: nothing to do.
-            }
-            Err(e) => {
-                self.toast = Some(short_message(&format!("Could not import PDF: {}", e)));
-                self.toast_timer = Some(std::time::Instant::now());
-            }
-        }
+        let start_pos = self.camera.center;
+
+        // Spawn the file picker on a background thread to avoid blocking the main event loop.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .set_title("Import PDF")
+                .pick_file();
+            let _ = tx.send(path);
+        });
+
+        self.file_picker = Some(FilePickerState {
+            kind: FilePickerKind::Pdf,
+            receiver: rx,
+            folder_id,
+            start_pos,
+        });
+        // Request a repaint so we can poll the receiver soon.
+        ctx.request_repaint();
     }
 
-    /// Open image file picker and insert at center of view
-    fn open_image_picker(&mut self) {
-        let center = self.camera.center;
-        let result = pick_and_import_image(
-            || {
-                rfd::FileDialog::new()
-                    .add_filter(
-                        "Images",
-                        &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff"],
-                    )
-                    .set_title("Import Image")
-                    .pick_file()
-            },
-            |path| {
-                let Some(folder_id) = self.current_folder_id.clone() else {
-                    return Err("No folder selected".to_string());
-                };
-                let image = self.import_image_file(&folder_id, path, center)?;
-                self.history.record(self.doc.clone());
-                self.doc
-                    .items
-                    .push(Arc::new(crate::document::Item::Image(image)));
-                self.sidebar.dirty = true;
-                Ok(())
-            },
-        );
-
-        if let Err(e) = result {
-            self.toast = Some(short_message(&format!("Could not import image: {}", e)));
+    /// Request opening the Image file picker (runs on background thread).
+    /// Returns immediately; the result is processed in `check_file_picker`.
+    fn request_image_picker(&mut self, ctx: &egui::Context) {
+        // Ignore if a picker is already open.
+        if self.file_picker.is_some() {
+            return;
+        }
+        let Some(folder_id) = self.current_folder_id.clone() else {
+            self.toast = Some("No folder selected".to_string());
             self.toast_timer = Some(std::time::Instant::now());
+            return;
+        };
+        let start_pos = self.camera.center;
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .add_filter(
+                    "Images",
+                    &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff"],
+                )
+                .set_title("Import Image")
+                .pick_file();
+            let _ = tx.send(path);
+        });
+
+        self.file_picker = Some(FilePickerState {
+            kind: FilePickerKind::Image,
+            receiver: rx,
+            folder_id,
+            start_pos,
+        });
+        ctx.request_repaint();
+    }
+
+    /// Check for file picker results and process them.
+    /// Called each frame.
+    fn check_file_picker(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.file_picker.take() else {
+            return;
+        };
+
+        // Try to receive the result without blocking.
+        match state.receiver.try_recv() {
+            Ok(Some(path)) => {
+                // File was picked, process it.
+                match state.kind {
+                    FilePickerKind::Pdf => {
+                        match crate::pdf::open_pdf_items_from_path(&state.folder_id, &path, state.start_pos) {
+                            Ok(items) => {
+                                self.history.record(self.doc.clone());
+                                for item in items {
+                                    self.doc.items.push(Arc::new(item));
+                                }
+                                self.sidebar.dirty = true;
+                            }
+                            Err(e) => {
+                                self.toast = Some(short_message(&format!("Could not import PDF: {}", e)));
+                                self.toast_timer = Some(std::time::Instant::now());
+                            }
+                        }
+                    }
+                    FilePickerKind::Image => {
+                        match self.import_image_file(&state.folder_id, &path, state.start_pos) {
+                            Ok(image) => {
+                                self.history.record(self.doc.clone());
+                                self.doc.items.push(Arc::new(crate::document::Item::Image(image)));
+                                self.sidebar.dirty = true;
+                            }
+                            Err(e) => {
+                                self.toast = Some(short_message(&format!("Could not import image: {}", e)));
+                                self.toast_timer = Some(std::time::Instant::now());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                // User cancelled the picker - silent no-op.
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                // Result not ready yet, put the state back.
+                self.file_picker = Some(state);
+                // Request another repaint to keep polling.
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // Channel closed unexpectedly - treat as cancel.
+            }
         }
     }
 
@@ -2677,11 +2768,11 @@ impl EmeraldNote {
 
             // Import PDF (Cmd+P)
             if shortcut_pressed(&input, &self.settings, Action::ImportPdf) {
-                self.import_pdf();
+                self.request_pdf_picker(ui.ctx());
             }
             // Import Image (Cmd+I)
             if shortcut_pressed(&input, &self.settings, Action::ImportImage) {
-                self.open_image_picker();
+                self.request_image_picker(ui.ctx());
             }
             // Open Page 1-9 (Cmd+1..9)
             for i in 1..=9 {
@@ -3399,7 +3490,11 @@ impl EmeraldNote {
         let mut bounds = Rect::NOTHING;
         for id in &self.selected {
             if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                bounds = bounds.union(item.bounds(ctx));
+                let item_bounds = match item.as_ref() {
+                    Item::Image(img) => img.aabb(),
+                    _ => item.bounds(ctx),
+                };
+                bounds = bounds.union(item_bounds);
             }
         }
         bounds
@@ -3438,7 +3533,11 @@ impl EmeraldNote {
         if self.selected.len() == 1 {
             if let Some(id) = self.selected.iter().next() {
                 if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                    let box_on_screen = Self::to_screen(item.bounds(ctx), &self.camera, viewport);
+                    let bounds = match item.as_ref() {
+                        Item::Image(img) => img.aabb(),
+                        _ => item.bounds(ctx),
+                    };
+                    let box_on_screen = Self::to_screen(bounds, &self.camera, viewport);
                     let handle_hit = select::hit(box_on_screen, screen_pos);
                     let kind = if item.can_rotate() && select::hit_rotate(box_on_screen, screen_pos) {
                         Some(TransformKind::Rotate)
@@ -3573,7 +3672,14 @@ impl EmeraldNote {
         let Some(item) = self.doc.items.iter().find(|item| item.id() == id) else {
             return;
         };
-        let start_rect = item.bounds(ctx);
+        let start_rect = match item.as_ref() {
+            Item::Image(img) => {
+                // Use rotated bounds for images so handles are in the right place
+                let corners = img.rotated_bounds();
+                Rect::from_points(&corners)
+            }
+            _ => item.bounds(ctx),
+        };
         let start = match &**item {
             Item::Stroke(stroke) => StartShape::Stroke(stroke.points.clone()),
             Item::Text(text) => StartShape::Text {
@@ -3740,7 +3846,8 @@ impl EmeraldNote {
             (StartShape::Shape(shape), TransformKind::Resize(handle)) => {
                 let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
                 let mut resized = shape.clone();
-                resized.scale(anchor, sx, sy);
+                // Scale in local (rotated) frame to preserve rotation
+                resized.scale_local(anchor, sx, sy);
                 resized.normalize();
                 Some(Change::Shape(resized))
             }
@@ -3761,14 +3868,18 @@ impl EmeraldNote {
             }
             (StartShape::Image(image), TransformKind::Resize(handle)) => {
                 let mods = ctx.input(|i| i.modifiers);
+                // Use rotated bounds for anchor calculation so handles are in the right place
+                let rotated_bounds = image.rotated_bounds();
+                let start_rect = Rect::from_points(&rotated_bounds);
                 let (anchor, sx, sy) =
-                    Self::resize_factors_image(drag.start_rect, handle, pointer, mods);
+                    Self::resize_factors_image(start_rect, handle, pointer, mods);
                 let mut resized = image.clone();
-                resized.scale(anchor, sx, sy);
+                // Scale in local (rotated) frame to preserve rotation
+                resized.scale_local(anchor, sx, sy);
                 Some(Change::Image(resized))
             }
             (StartShape::Image(image), TransformKind::Rotate) => {
-                let center = image.bounds().center();
+                let center = image.visual_center();
                 let start_angle = (drag.start_pointer - center).angle();
                 let now_angle = (pointer - center).angle();
                 let mut rotated = image.clone();
@@ -3838,7 +3949,10 @@ impl EmeraldNote {
 
         for id in &ids {
             if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                let item_bounds = item.bounds(ctx);
+                let item_bounds = match item.as_ref() {
+                    Item::Image(img) => img.aabb(),
+                    _ => item.bounds(ctx),
+                };
                 bounds = bounds.union(item_bounds);
                 let start = match &**item {
                     Item::Stroke(stroke) => StartShape::Stroke(stroke.points.clone()),
@@ -3988,7 +4102,8 @@ impl EmeraldNote {
                 (StartShape::Shape(shape), TransformKind::Resize(handle)) => {
                     let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
                     let mut resized = shape.clone();
-                    resized.scale(anchor, sx, sy);
+                    // Scale in local (rotated) frame to preserve rotation
+                    resized.scale_local(anchor, sx, sy);
                     resized.normalize();
                     Some(Change::Shape(resized))
                 }
@@ -4007,18 +4122,22 @@ impl EmeraldNote {
                 }
                 (StartShape::Image(image), TransformKind::Resize(handle)) => {
                     let mods = ctx.input(|i| i.modifiers);
+                    // Use rotated bounds for anchor calculation so handles are in the right place
+                    let rotated_bounds = image.rotated_bounds();
+                    let start_rect = Rect::from_points(&rotated_bounds);
                     let (anchor, sx, sy) =
-                        Self::resize_factors_image(drag.start_rect, handle, pointer, mods);
+                        Self::resize_factors_image(start_rect, handle, pointer, mods);
                     let mut resized = image.clone();
-                    resized.scale(anchor, sx, sy);
+                    // Scale in local (rotated) frame to preserve rotation
+                    resized.scale_local(anchor, sx, sy);
                     Some(Change::Image(resized))
                 }
                 (StartShape::Image(image), TransformKind::Rotate) => {
-                    let image_center = image.bounds().center();
-                    let start_angle = (drag.start_pointer - image_center).angle();
-                    let now_angle = (pointer - image_center).angle();
+                    let center = image.visual_center();
+                    let start_angle = (drag.start_pointer - center).angle();
+                    let now_angle = (pointer - center).angle();
                     let mut rotated = image.clone();
-                    rotated.rotate(image_center, now_angle - start_angle);
+                    rotated.rotate(center, now_angle - start_angle);
                     Some(Change::Image(rotated))
                 }
             };
@@ -4255,7 +4374,11 @@ impl EmeraldNote {
     fn hover_cursor(&self, ctx: &egui::Context, screen_pos: Pos2, viewport: Rect) -> CursorIcon {
         if let Some(id) = self.selected.iter().next() {
             if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                let box_on_screen = Self::to_screen(item.bounds(ctx), &self.camera, viewport);
+                let bounds = match item.as_ref() {
+                    Item::Image(img) => img.aabb(),
+                    _ => item.bounds(ctx),
+                };
+                let box_on_screen = Self::to_screen(bounds, &self.camera, viewport);
                 if item.can_rotate() && select::hit_rotate(box_on_screen, screen_pos) {
                     return CursorIcon::Grab;
                 }
@@ -5246,7 +5369,11 @@ fn resize_factors_image(
         let mut bounds = Rect::NOTHING;
         for id in &self.selected {
             if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                bounds = bounds.union(item.bounds(ctx));
+                let item_bounds = match item.as_ref() {
+                    Item::Image(img) => img.aabb(),
+                    _ => item.bounds(ctx),
+                };
+                bounds = bounds.union(item_bounds);
             }
         }
         if bounds == Rect::NOTHING {
@@ -5258,7 +5385,11 @@ fn resize_factors_image(
         // Draw thin outline around each selected item
         for id in &self.selected {
             if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
-                let item_screen = Self::to_screen(item.bounds(ctx), &self.camera, viewport);
+                let item_bounds = match item.as_ref() {
+                    Item::Image(img) => img.aabb(),
+                    _ => item.bounds(ctx),
+                };
+                let item_screen = Self::to_screen(item_bounds, &self.camera, viewport);
                 painter.rect_stroke(
                     item_screen,
                     2.0,
@@ -5283,6 +5414,9 @@ impl eframe::App for EmeraldNote {
             self.debug_frame_count = 0;
             self.debug_frame_last_print = now;
         }
+
+        // Check for async file picker results.
+        self.check_file_picker(ui.ctx());
 
         let pen = pen::read();
 
@@ -5645,8 +5779,13 @@ impl eframe::App for EmeraldNote {
             if self.tool == Tool::Select && self.editing.is_none() && self.selected.len() == 1 {
                 if let Some(id) = self.selected.iter().next() {
                     if let Some(item) = self.doc.items.iter().find(|item| item.id() == *id) {
+                        // Use axis-aligned bounds for rotated items (visual bounds)
+                        let bounds = match item.as_ref() {
+                            Item::Image(img) => img.aabb(),
+                            _ => item.bounds(ui.ctx()),
+                        };
                         let box_on_screen =
-                            Self::to_screen(item.bounds(ui.ctx()), &self.camera, viewport);
+                            Self::to_screen(bounds, &self.camera, viewport);
                         select::paint(&painter, box_on_screen, item.can_rotate());
                     }
                 }

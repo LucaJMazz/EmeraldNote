@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use eframe::{egui, epaint};
 use eframe::egui::{Color32, Context, Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -19,17 +20,17 @@ use crate::serde_helpers::{deserialize_pos2, serialize_pos2};
 pub struct Image {
     /// Relative path to the image file (e.g. "assets/page-uuid/image.png").
     pub path: String,
-    /// Top-left corner in page coordinates.
+    /// Top-left corner of the unrotated image in page coordinates.
     #[serde(
         serialize_with = "serialize_pos2",
         deserialize_with = "deserialize_pos2"
     )]
     pub pos: Pos2,
-    /// Display width in page units.
+    /// Display width in page units (unrotated).
     pub width: f32,
-    /// Display height in page units.
+    /// Display height in page units (unrotated).
     pub height: f32,
-    /// Rotation in radians.
+    /// Rotation in radians around the visual center.
     pub rotation: f32,
     /// Unique identifier for this image.
     #[serde(default = "uuid::Uuid::new_v4")]
@@ -53,13 +54,54 @@ impl Image {
     }
 
     /// The bounding rectangle in page coordinates (unrotated).
+    /// This is the rectangle before rotation is applied.
     pub fn bounds(&self) -> Rect {
         Rect::from_min_size(self.pos, Vec2::new(self.width, self.height))
     }
 
-    /// Center of the image.
+    /// The visual center of the image in world coordinates, accounting for rotation.
+    /// This is the point around which the image visually rotates.
+    pub fn visual_center(&self) -> Pos2 {
+        if self.rotation.abs() < 1e-6 {
+            return self.bounds().center();
+        }
+        let local_center = Vec2::new(self.width * 0.5, self.height * 0.5);
+        let (sin, cos) = self.rotation.sin_cos();
+        let rotated = Vec2::new(local_center.x * cos - local_center.y * sin, local_center.x * sin + local_center.y * cos);
+        self.pos + rotated
+    }
+
+    /// Center of the unrotated bounds (for backward compatibility).
     pub fn center(&self) -> Pos2 {
         self.bounds().center()
+    }
+
+    /// The rotated bounding rectangle in page coordinates.
+    /// Returns the four corners of the rotated image.
+    pub fn rotated_bounds(&self) -> [Pos2; 4] {
+        let rect = self.bounds();
+        let center = self.visual_center();
+        let corners = [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ];
+        let (sin, cos) = self.rotation.sin_cos();
+        corners.map(|corner| {
+            let v = corner - center;
+            center + Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
+        })
+    }
+
+    /// Axis-aligned bounding box of the rotated image.
+    /// Useful for hit-testing and culling.
+    pub fn aabb(&self) -> Rect {
+        if self.rotation.abs() < 1e-6 {
+            return self.bounds();
+        }
+        let corners = self.rotated_bounds();
+        Rect::from_points(&corners)
     }
 
     /// Is `world` close enough to count as touching this image?
@@ -83,7 +125,9 @@ impl Image {
         self.pos += delta;
     }
 
-    /// Scale around anchor.
+    /// Scale around anchor in world coordinates.
+    /// For rotated images, this scales in world space, not local space.
+    /// Use `scale_local` for scaling in the image's local (rotated) frame.
     pub fn scale(&mut self, anchor: Pos2, sx: f32, sy: f32) {
         self.pos = Pos2::new(
             anchor.x + (self.pos.x - anchor.x) * sx,
@@ -93,12 +137,36 @@ impl Image {
         self.height *= sy;
     }
 
+    /// Scale in the image's local (rotated) coordinate frame.
+    /// This preserves the rotation and scales around the anchor as if the image were not rotated.
+    pub fn scale_local(&mut self, anchor: Pos2, sx: f32, sy: f32) {
+        if self.rotation.abs() < 1e-6 {
+            self.scale(anchor, sx, sy);
+            return;
+        }
+        // Transform anchor to local (unrotated) space
+        let center = self.visual_center();
+        let (sin, cos) = (-self.rotation).sin_cos();
+        let local_anchor = center + Vec2::new(
+            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
+            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
+        );
+        // Scale in local space
+        self.scale(local_anchor, sx, sy);
+    }
+
     /// Rotate around pivot.
     pub fn rotate(&mut self, pivot: Pos2, radians: f32) {
         let v = self.pos - pivot;
         let (sin, cos) = radians.sin_cos();
         self.pos = pivot + Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos);
         self.rotation += radians;
+        // Normalize rotation to [-pi, pi]
+        if self.rotation > std::f32::consts::PI {
+            self.rotation -= std::f32::consts::TAU;
+        } else if self.rotation < -std::f32::consts::PI {
+            self.rotation += std::f32::consts::TAU;
+        }
     }
 
     /// Draw the image using a cached texture.
@@ -115,14 +183,31 @@ impl Image {
         notes_root: &Path,
         texture_cache: &mut HashMap<String, TextureHandle>,
     ) {
-        let screen_pos = camera.world_to_screen(self.pos, viewport);
-        let screen_size = Vec2::new(self.width * camera.zoom, self.height * camera.zoom);
-        let screen_rect = Rect::from_min_size(screen_pos, screen_size);
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 
         // Already loaded: draw it and keep the handle alive in the cache.
         if let Some(texture) = texture_cache.get(&self.path) {
-            painter.image(texture.id(), screen_rect, uv, Color32::WHITE);
+            if self.rotation.abs() < 1e-6 {
+                let screen_pos = camera.world_to_screen(self.pos, viewport);
+                let screen_size = Vec2::new(self.width * camera.zoom, self.height * camera.zoom);
+                let screen_rect = Rect::from_min_size(screen_pos, screen_size);
+                painter.image(texture.id(), screen_rect, uv, Color32::WHITE);
+            } else {
+                // Draw rotated image using a mesh with four corners
+                let corners = self.rotated_bounds();
+                let screen_corners: [Pos2; 4] = corners.map(|c| camera.world_to_screen(c, viewport));
+                let mesh = epaint::Mesh {
+                    texture_id: texture.id(),
+                    vertices: [
+                        epaint::Vertex { pos: screen_corners[0], uv: Pos2::new(0.0, 0.0), color: Color32::WHITE },
+                        epaint::Vertex { pos: screen_corners[1], uv: Pos2::new(1.0, 0.0), color: Color32::WHITE },
+                        epaint::Vertex { pos: screen_corners[2], uv: Pos2::new(1.0, 1.0), color: Color32::WHITE },
+                        epaint::Vertex { pos: screen_corners[3], uv: Pos2::new(0.0, 1.0), color: Color32::WHITE },
+                    ].into(),
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                };
+                painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+            }
             return;
         }
 
@@ -159,7 +244,27 @@ impl Image {
             },
         );
 
-        painter.image(texture.id(), screen_rect, uv, Color32::WHITE);
+        // Draw the newly loaded texture
+        let screen_pos = camera.world_to_screen(self.pos, viewport);
+        let screen_size = Vec2::new(self.width * camera.zoom, self.height * camera.zoom);
+        let screen_rect = Rect::from_min_size(screen_pos, screen_size);
+        if self.rotation.abs() < 1e-6 {
+            painter.image(texture.id(), screen_rect, uv, Color32::WHITE);
+        } else {
+            let corners = self.rotated_bounds();
+            let screen_corners: [Pos2; 4] = corners.map(|c| camera.world_to_screen(c, viewport));
+            let mesh = epaint::Mesh {
+                texture_id: texture.id(),
+                vertices: [
+                    epaint::Vertex { pos: screen_corners[0], uv: Pos2::new(0.0, 0.0), color: Color32::WHITE },
+                    epaint::Vertex { pos: screen_corners[1], uv: Pos2::new(1.0, 0.0), color: Color32::WHITE },
+                    epaint::Vertex { pos: screen_corners[2], uv: Pos2::new(1.0, 1.0), color: Color32::WHITE },
+                    epaint::Vertex { pos: screen_corners[3], uv: Pos2::new(0.0, 1.0), color: Color32::WHITE },
+                ].into(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+            };
+            painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+        }
         texture_cache.insert(self.path.clone(), texture);
     }
 
