@@ -404,6 +404,19 @@ impl Shape {
         self.raw_bounds().center()
     }
 
+    /// Get the current rotation angle of the shape in radians.
+    /// For rectangles, this is the angle of the first edge (left_top -> right_top).
+    /// For ellipses, this is the angle of the u axis vector.
+    pub fn rotation(&self) -> f32 {
+        match &self.body {
+            Body::Points(points) if points.len() >= 2 => {
+                (points[1] - points[0]).angle()
+            }
+            Body::Ellipse { u, .. } => u.angle(),
+            _ => 0.0,
+        }
+    }
+
     /// Turn every point around `pivot` by `radians`.
     pub fn rotate(&mut self, pivot: Pos2, radians: f32) {
         let (sin, cos) = radians.sin_cos();
