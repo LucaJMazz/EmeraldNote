@@ -900,9 +900,22 @@ impl EmeraldNote {
             Tool::Zoom => self.zoom_settings_ui(ui),
             Tool::Eraser => self.eraser_settings_ui(ui),
             Tool::Select | Tool::Eyedropper => {
-                // No settings for these tools
+                // Show text settings if text boxes are selected, or if we're editing.
+                if self.has_selected_text_boxes() || self.editing.is_some() {
+                    self.text_settings_ui(ui);
+                }
             }
         }
+    }
+
+    /// Returns true if any selected item is a text box.
+    fn has_selected_text_boxes(&self) -> bool {
+        self.selected.iter().any(|id| {
+            self.doc
+                .items
+                .iter()
+                .any(|item| item.id() == *id && matches!(item.as_ref(), Item::Text(_)))
+        })
     }
 
     /// Pen settings: Size, Sensitivity
@@ -956,14 +969,86 @@ impl EmeraldNote {
     }
 
     /// Text settings: Size, Font dropdown, Text colour
+    ///
+    /// Priority:
+    /// 1. If actively editing a text box, show and change that box.
+    /// 2. Else if text boxes are selected, show and change all selected boxes.
+    /// 3. Else show and change the defaults for the next new text box.
     fn text_settings_ui(&mut self, ui: &mut egui::Ui) {
-        // Size
-        ui.label("Size");
-        let mut size = if let Some(edit) = &mut self.editing {
+        // Determine which text boxes we're targeting.
+        let editing_id = self.editing.as_ref().and_then(|e| e.id);
+        let has_selection = !self.selected.is_empty();
+        let targets_selection = !editing_id.is_some() && has_selection && self.has_selected_text_boxes();
+
+        // Collect selected text box IDs for batch updates.
+        let selected_text_ids: Vec<uuid::Uuid> = if targets_selection {
+            self.selected
+                .iter()
+                .filter(|id| {
+                    self.doc
+                        .items
+                        .iter()
+                        .any(|item| item.id() == **id && matches!(item.as_ref(), Item::Text(_)))
+                })
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Helper to get the current value for display.
+        let current_size = if let Some(edit) = &self.editing {
             edit.font_size
+        } else if targets_selection && !selected_text_ids.is_empty() {
+            // Show the size of the first selected text box.
+            self.doc
+                .items
+                .iter()
+                .find(|item| item.id() == selected_text_ids[0])
+                .and_then(|item| match item.as_ref() {
+                    Item::Text(t) => Some(t.font_size),
+                    _ => None,
+                })
+                .unwrap_or(self.settings.text_size_for_new)
         } else {
             self.settings.text_size_for_new
         };
+
+        let current_family = if let Some(edit) = &self.editing {
+            edit.font_family
+        } else if targets_selection && !selected_text_ids.is_empty() {
+            self.doc
+                .items
+                .iter()
+                .find(|item| item.id() == selected_text_ids[0])
+                .and_then(|item| match item.as_ref() {
+                    Item::Text(t) => Some(t.font_family),
+                    _ => None,
+                })
+                .unwrap_or(self.settings.text_font_for_new)
+        } else {
+            self.settings.text_font_for_new
+        };
+
+        let current_colour = if let Some(edit) = &self.editing {
+            edit.color
+        } else if targets_selection && !selected_text_ids.is_empty() {
+            self.doc
+                .items
+                .iter()
+                .find(|item| item.id() == selected_text_ids[0])
+                .and_then(|item| match item.as_ref() {
+                    Item::Text(t) => Some(t.color),
+                    _ => None,
+                })
+                .unwrap_or(self.settings.text_colour_for_new)
+        } else {
+            self.settings.text_colour_for_new
+        };
+
+        // Size
+        ui.label("Size");
+        let mut size = current_size;
         let response = ui.add(egui::DragValue::new(&mut size)
             .speed(0.5)
             .range(8.0..=144.0)
@@ -971,6 +1056,14 @@ impl EmeraldNote {
         if response.changed() {
             if let Some(edit) = &mut self.editing {
                 edit.font_size = size;
+            } else if targets_selection {
+                for item in &mut self.doc.items {
+                    if selected_text_ids.contains(&item.id()) {
+                        if let Item::Text(text) = Arc::make_mut(item) {
+                            text.font_size = size;
+                        }
+                    }
+                }
             } else {
                 self.settings.text_size_for_new = size;
             }
@@ -979,11 +1072,6 @@ impl EmeraldNote {
         ui.add_space(8.0);
         // Font dropdown
         ui.label("Font");
-        let current_family = if let Some(edit) = &self.editing {
-            edit.font_family
-        } else {
-            self.settings.text_font_for_new
-        };
         let mut new_family = current_family;
         egui::ComboBox::from_id_salt("toolbar_font_family")
             .selected_text(current_family.name())
@@ -996,6 +1084,14 @@ impl EmeraldNote {
         if new_family != current_family {
             if let Some(edit) = &mut self.editing {
                 edit.font_family = new_family;
+            } else if targets_selection {
+                for item in &mut self.doc.items {
+                    if selected_text_ids.contains(&item.id()) {
+                        if let Item::Text(text) = Arc::make_mut(item) {
+                            text.font_family = new_family;
+                        }
+                    }
+                }
             } else {
                 self.settings.text_font_for_new = new_family;
             }
@@ -1005,12 +1101,7 @@ impl EmeraldNote {
         // Text colour
         ui.label("Text colour");
         let (colour_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(theme::COLOR_SWATCH), egui::Sense::click());
-        let text_colour = if let Some(edit) = &self.editing {
-            edit.color
-        } else {
-            self.settings.text_colour_for_new
-        };
-        ui.painter().rect_filled(colour_rect, 3.0, text_colour);
+        ui.painter().rect_filled(colour_rect, 3.0, current_colour);
         ui.painter().rect_stroke(colour_rect, 3.0,
             egui::Stroke::new(1.0, theme::FIELD_BORDER),
             egui::StrokeKind::Middle);
@@ -2427,9 +2518,9 @@ impl EmeraldNote {
             }
         }
 
-        // Bare 'X' key swaps primary and secondary colors.
-        // Only when not typing, no modifiers (Cmd+X is cut), and hex box not focused.
-        if input.key_pressed(Key::X) && !input.modifiers.command && !input.modifiers.ctrl {
+        // Swap colours: bare X. Goes through the shortcut system so it
+        // respects exact modifier matching (Shift+X does NOT swap).
+        if shortcut_pressed(&input, &self.settings, Action::SwapColors) {
             if self.editing.is_none() && !self.color_picker_hex_focus {
                 self.swap_colors();
             }
@@ -3669,7 +3760,9 @@ impl EmeraldNote {
                 Some(Change::Image(moved))
             }
             (StartShape::Image(image), TransformKind::Resize(handle)) => {
-                let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
+                let mods = ctx.input(|i| i.modifiers);
+                let (anchor, sx, sy) =
+                    Self::resize_factors_image(drag.start_rect, handle, pointer, mods);
                 let mut resized = image.clone();
                 resized.scale(anchor, sx, sy);
                 Some(Change::Image(resized))
@@ -3913,7 +4006,9 @@ impl EmeraldNote {
                     Some(Change::Image(moved))
                 }
                 (StartShape::Image(image), TransformKind::Resize(handle)) => {
-                    let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
+                    let mods = ctx.input(|i| i.modifiers);
+                    let (anchor, sx, sy) =
+                        Self::resize_factors_image(drag.start_rect, handle, pointer, mods);
                     let mut resized = image.clone();
                     resized.scale(anchor, sx, sy);
                     Some(Change::Image(resized))
@@ -5027,6 +5122,86 @@ fn resize_factors(rect: Rect, handle: Handle, pointer: Pos2) -> (Pos2, f32, f32)
         1.0
     };
     (anchor, sx, sy)
+}
+
+/// Photoshop-style resize factors for images.
+///
+/// Modifiers:
+/// - Default (corner): maintain aspect ratio, opposite corner fixed
+/// - Shift (corner): free stretch (independent width/height)
+/// - Alt/Option (corner): scale from center, maintain aspect ratio
+/// - Shift+Alt (corner): free stretch from center
+/// - Edge handles: stretch only that direction (Shift has no effect)
+/// - Alt/Option (edge): scale from center (opposite edge fixed)
+/// - Shift+Alt (edge): scale from center
+fn resize_factors_image(
+    rect: Rect,
+    handle: Handle,
+    pointer: Pos2,
+    mods: egui::Modifiers,
+) -> (Pos2, f32, f32) {
+    let shift = mods.shift;
+    let alt = mods.alt;
+    let is_corner = handle.scales() == (true, true);
+
+    if is_corner {
+        // Corner handle: can scale both axes
+        let anchor = if alt {
+            // Alt: scale from center
+            rect.center()
+        } else {
+            // Default: opposite corner fixed
+            handle.anchor(rect)
+        };
+        let moving = handle.position(rect);
+
+        let sx = if (moving.x - anchor.x).abs() > 1e-4 {
+            let raw_sx = (pointer.x - anchor.x) / (moving.x - anchor.x);
+            raw_sx.clamp(-20.0, 20.0)
+        } else {
+            1.0
+        };
+        let sy = if (moving.y - anchor.y).abs() > 1e-4 {
+            let raw_sy = (pointer.y - anchor.y) / (moving.y - anchor.y);
+            raw_sy.clamp(-20.0, 20.0)
+        } else {
+            1.0
+        };
+
+        if shift {
+            // Shift: free stretch (independent)
+            (anchor, sx, sy)
+        } else {
+            // Default: maintain aspect ratio
+            let scale = (sx.abs() * sy.abs()).sqrt() * (if sx * sy >= 0.0 { 1.0 } else { -1.0 });
+            (anchor, scale, scale)
+        }
+    } else {
+        // Edge handle: only one axis scales
+        let (scale_x, scale_y) = handle.scales();
+        let anchor = if alt {
+            // Alt: scale from center (opposite edge fixed)
+            rect.center()
+        } else {
+            // Default: opposite edge fixed
+            handle.anchor(rect)
+        };
+        let moving = handle.position(rect);
+
+        let sx = if scale_x && (moving.x - anchor.x).abs() > 1e-4 {
+            let raw_sx = (pointer.x - anchor.x) / (moving.x - anchor.x);
+            raw_sx.clamp(-20.0, 20.0)
+        } else {
+            1.0
+        };
+        let sy = if scale_y && (moving.y - anchor.y).abs() > 1e-4 {
+            let raw_sy = (pointer.y - anchor.y) / (moving.y - anchor.y);
+            raw_sy.clamp(-20.0, 20.0)
+        } else {
+            1.0
+        };
+        (anchor, sx, sy)
+    }
 }
     /// Draw a thin dashed line for the lasso preview while drawing.
     fn draw_lasso_preview(&self, painter: &egui::Painter, viewport: Rect) {

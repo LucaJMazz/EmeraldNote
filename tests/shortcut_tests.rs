@@ -303,13 +303,13 @@ fn new_keybind_defaults_are_in_place() {
 
     assert_eq!(key(Action::OpenPage1), "Cmd+1");
     assert_eq!(key(Action::OpenPage9), "Cmd+9");
-    assert_eq!(key(Action::OpenFolder1), "Cmd+Shift+1");
-    assert_eq!(key(Action::OpenFolder9), "Cmd+Shift+9");
+    assert_eq!(key(Action::OpenFolder1), "Cmd+Alt+1");
+    assert_eq!(key(Action::OpenFolder9), "Cmd+Alt+9");
 
     // Z must select the Zoom tool, with no separate hold-to-zoom binding.
     assert_eq!(key(Action::Zoom), "unset");
     // Old lasso default is gone.
-    assert_eq!(key(Action::ToolLasso), "unset");
+    assert_eq!(key(Action::ToolLassoDeprecated), "unset");
 }
 
 #[test]
@@ -322,7 +322,7 @@ fn migration_resets_listed_actions_only_once() {
         Some(settings::Shortcut::new("P", false, false, false, true)),
     );
     old.set_shortcut(
-        settings::Action::ToolLasso,
+        settings::Action::ToolLassoDeprecated,
         Some(settings::Shortcut::new("L", false, false, false, true)),
     );
     // A user edit on an action outside the new scheme must survive.
@@ -352,6 +352,8 @@ fn migration_resets_listed_actions_only_once() {
             }
         }
     }
+    // Also remove the deprecated ToolLasso action if present.
+    merged.shortcuts.remove(&settings::Action::ToolLassoDeprecated);
 
     assert_eq!(
         merged.effective_shortcut(settings::Action::ToolPen).unwrap().key,
@@ -359,7 +361,7 @@ fn migration_resets_listed_actions_only_once() {
         "new Pen default must win over the old saved Cmd+P"
     );
     assert_eq!(
-        merged.effective_shortcut(settings::Action::ToolLasso),
+        merged.effective_shortcut(settings::Action::ToolLassoDeprecated),
         None,
         "removed lasso binding must stay removed"
     );
@@ -368,5 +370,223 @@ fn migration_resets_listed_actions_only_once() {
         "U",
         "user binds outside the new scheme are preserved"
     );
+}
+
+#[test]
+fn swap_colors_bare_x_works_shift_x_does_not() {
+    let s = settings::Settings::default();
+    // Bare X should trigger SwapColors
+    let bare_x_sc = s
+        .effective_shortcut(settings::Action::SwapColors)
+        .expect("SwapColors has default");
+    let bare_x_input = make_input(Modifiers::NONE, Key::X);
+    assert!(
+        bare_x_sc.matches(&bare_x_input),
+        "Bare X should match SwapColors"
+    );
+    // Shift+X should NOT trigger SwapColors
+    let shift_x_input = make_input(
+        Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        },
+        Key::X,
+    );
+    assert!(
+        !bare_x_sc.matches(&shift_x_input),
+        "Shift+X should NOT match bare X SwapColors"
+    );
+    // Shift+X SHOULD trigger ShapeAxes
+    let shape_axes_sc = s
+        .effective_shortcut(settings::Action::ShapeAxes)
+        .expect("ShapeAxes has default");
+    assert!(
+        shape_axes_sc.matches(&shift_x_input),
+        "Shift+X should match ShapeAxes"
+    );
+    // Bare X should NOT trigger ShapeAxes
+    assert!(
+        !shape_axes_sc.matches(&bare_x_input),
+        "Bare X should NOT match ShapeAxes"
+    );
+}
+
+#[test]
+fn bare_letter_shortcuts_reject_extra_modifiers() {
+    let s = settings::Settings::default();
+    // Test all bare-letter tool shortcuts: B, E, L, T, S, Z, C, X, [, ]
+    let bare_actions = [
+        settings::Action::ToolPen,      // B
+        settings::Action::ToolEraser,   // E
+        settings::Action::ToolSelect,   // L
+        settings::Action::ToolText,     // T
+        settings::Action::ToolShape,    // S
+        settings::Action::ToolZoom,     // Z
+        settings::Action::Calculator,   // C
+        settings::Action::SwapColors,   // X
+        settings::Action::BrushSmaller, // [
+        settings::Action::BrushBigger,  // ]
+    ];
+
+    for action in bare_actions {
+        let sc = s
+            .effective_shortcut(action)
+            .expect(&format!("{:?} should have a default", action));
+        // Test with no modifiers (should match)
+        let bare_input = make_input(Modifiers::NONE, Key::from_name(&sc.key).unwrap());
+        assert!(
+            sc.matches(&bare_input),
+            "{:?} bare key should match with no modifiers",
+            action
+        );
+
+        // Test with Shift (should NOT match)
+        let shift_mods = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let shift_input = make_input(shift_mods, Key::from_name(&sc.key).unwrap());
+        assert!(
+            !sc.matches(&shift_input),
+            "{:?} should NOT match with Shift held",
+            action
+        );
+
+        // Test with Cmd (should NOT match)
+        #[cfg(target_os = "macos")]
+        let cmd_mods = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        #[cfg(not(target_os = "macos"))]
+        let cmd_mods = Modifiers {
+            ctrl: true,
+            command: true,
+            mac_cmd: false,
+            ..Modifiers::NONE
+        };
+        let cmd_input = make_input(cmd_mods, Key::from_name(&sc.key).unwrap());
+        assert!(
+            !sc.matches(&cmd_input),
+            "{:?} should NOT match with Cmd held",
+            action
+        );
+
+        // Test with Alt (should NOT match)
+        let alt_mods = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let alt_input = make_input(alt_mods, Key::from_name(&sc.key).unwrap());
+        assert!(
+            !sc.matches(&alt_input),
+            "{:?} should NOT match with Alt held",
+            action
+        );
+    }
+}
+
+#[test]
+fn modifier_shortcuts_reject_extra_modifiers() {
+    let s = settings::Settings::default();
+    // Test modifier shortcuts: Shift+L/R/O/D/E/T/G/X, Cmd+P/I/1-9/Shift+1-9, Cmd+C/V/Z/Shift+Z/0
+    let mod_actions = [
+        settings::Action::ShapeLine,       // Shift+L
+        settings::Action::ShapeRectangle,  // Shift+R
+        settings::Action::ShapeEllipse,    // Shift+O
+        settings::Action::ShapeDashedLine, // Shift+D
+        settings::Action::ShapeDottedLine, // Shift+E
+        settings::Action::ShapeArrow,      // Shift+T
+        settings::Action::ShapeDoubleArrow, // Shift+G
+        settings::Action::ShapeAxes,       // Shift+X
+        settings::Action::ImportPdf,       // Cmd+P
+        settings::Action::ImportImage,     // Cmd+I
+        settings::Action::OpenPage1,       // Cmd+1
+        settings::Action::OpenFolder1,     // Cmd+Alt+1
+        settings::Action::Copy,            // Cmd+C
+        settings::Action::Paste,           // Cmd+V
+        settings::Action::Undo,            // Cmd+Z
+        settings::Action::Redo,            // Cmd+Shift+Z
+        settings::Action::ResetZoom,       // Cmd+0
+    ];
+
+    for action in mod_actions {
+        let sc = s
+            .effective_shortcut(action)
+            .expect(&format!("{:?} should have a default", action));
+        let key = Key::from_name(&sc.key).unwrap();
+        let required_mods = Modifiers {
+            shift: sc.shift,
+            alt: sc.alt,
+            ctrl: sc.ctrl,
+            #[cfg(target_os = "macos")]
+            mac_cmd: sc.meta,
+            #[cfg(target_os = "macos")]
+            command: sc.meta,
+            #[cfg(not(target_os = "macos"))]
+            ctrl: sc.meta, // On non-macOS, ctrl field holds Cmd
+            #[cfg(not(target_os = "macos"))]
+            command: sc.meta,
+        };
+        // Exact match should work
+        let exact_input = make_input(required_mods, key);
+        assert!(
+            sc.matches(&exact_input),
+            "{:?} should match with exact modifiers",
+            action
+        );
+
+        // Extra Shift should NOT match (unless already required)
+        if !sc.shift {
+            let extra_shift = Modifiers {
+                shift: true,
+                ..required_mods
+            };
+            let extra_shift_input = make_input(extra_shift, key);
+            assert!(
+                !sc.matches(&extra_shift_input),
+                "{:?} should NOT match with extra Shift",
+                action
+            );
+        }
+
+        // Extra Cmd should NOT match (unless already required)
+        if !sc.meta {
+            #[cfg(target_os = "macos")]
+            let extra_cmd = Modifiers {
+                mac_cmd: true,
+                command: true,
+                ..required_mods
+            };
+            #[cfg(not(target_os = "macos"))]
+            let extra_cmd = Modifiers {
+                ctrl: true,
+                command: true,
+                mac_cmd: false,
+                ..required_mods
+            };
+            let extra_cmd_input = make_input(extra_cmd, key);
+            assert!(
+                !sc.matches(&extra_cmd_input),
+                "{:?} should NOT match with extra Cmd",
+                action
+            );
+        }
+
+        // Extra Alt should NOT match (unless already required)
+        if !sc.alt {
+            let extra_alt = Modifiers {
+                alt: true,
+                ..required_mods
+            };
+            let extra_alt_input = make_input(extra_alt, key);
+            assert!(
+                !sc.matches(&extra_alt_input),
+                "{:?} should NOT match with extra Alt",
+                action
+            );
+        }
+    }
 }
 

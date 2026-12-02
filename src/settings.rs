@@ -168,7 +168,6 @@ pub enum Action {
     ToolEraser,
     ToolEyedropper,
     ToolZoom,
-    ToolLasso,
     // Brush
     BrushSmaller,
     BrushBigger,
@@ -215,10 +214,16 @@ pub enum Action {
     Delete,
     Pan,
     Zoom,
+    SwapColors,
+    /// Deprecated: Lasso is now part of the Select tool.
+    /// Kept for deserialization of old settings files.
+    #[serde(alias = "ToolLasso")]
+    ToolLassoDeprecated,
 }
 
 impl Action {
     /// All actions, in a logical order for the settings UI.
+    /// Does not include deprecated actions.
     pub const ALL: [Self; 47] = [
         // Tools
         Self::ToolPen,
@@ -227,7 +232,6 @@ impl Action {
         Self::ToolEraser,
         Self::ToolEyedropper,
         Self::ToolZoom,
-        Self::ToolLasso,
         Self::ToolShape,
         // Brush
         Self::BrushSmaller,
@@ -273,6 +277,7 @@ impl Action {
         Self::Delete,
         Self::Pan,
         Self::Zoom,
+        Self::SwapColors,
     ];
 
     /// Human-readable label.
@@ -284,7 +289,6 @@ impl Action {
             Self::ToolEraser => "Eraser tool",
             Self::ToolEyedropper => "Eyedropper tool (hold)",
             Self::ToolZoom => "Zoom tool (click+drag)",
-            Self::ToolLasso => "Lasso tool",
             Self::ToolShape => "Shape tool (last used)",
             Self::BrushSmaller => "Brush size down",
             Self::BrushBigger => "Brush size up",
@@ -325,6 +329,8 @@ impl Action {
             Self::Delete => "Delete selection",
             Self::Pan => "Pan (hold)",
             Self::Zoom => "Zoom (hold + drag)",
+            Self::SwapColors => "Swap primary/secondary colours",
+            Self::ToolLassoDeprecated => "Lasso tool (deprecated)",
         }
     }
 
@@ -338,7 +344,6 @@ impl Action {
             Self::ToolEraser => Some(Shortcut::new("E", false, false, false, false)), // E
             Self::ToolEyedropper => Some(Shortcut::new("I", false, false, false, false)), // I (hold)
             Self::ToolZoom => Some(Shortcut::new("Z", false, false, false, false)), // Z
-            Self::ToolLasso => None, // Removed: Lasso is part of Select tool
             Self::ToolShape => Some(Shortcut::new("S", false, false, false, false)), // S
             // Brush
             Self::BrushSmaller => Some(Shortcut::new("[", false, false, false, false)), // [
@@ -365,15 +370,15 @@ impl Action {
             Self::OpenPage7 => Some(Shortcut::new("7", false, false, false, true)),
             Self::OpenPage8 => Some(Shortcut::new("8", false, false, false, true)),
             Self::OpenPage9 => Some(Shortcut::new("9", false, false, false, true)),
-            Self::OpenFolder1 => Some(Shortcut::new("1", false, true, false, true)), // Cmd+Shift+1
-            Self::OpenFolder2 => Some(Shortcut::new("2", false, true, false, true)),
-            Self::OpenFolder3 => Some(Shortcut::new("3", false, true, false, true)),
-            Self::OpenFolder4 => Some(Shortcut::new("4", false, true, false, true)),
-            Self::OpenFolder5 => Some(Shortcut::new("5", false, true, false, true)),
-            Self::OpenFolder6 => Some(Shortcut::new("6", false, true, false, true)),
-            Self::OpenFolder7 => Some(Shortcut::new("7", false, true, false, true)),
-            Self::OpenFolder8 => Some(Shortcut::new("8", false, true, false, true)),
-            Self::OpenFolder9 => Some(Shortcut::new("9", false, true, false, true)),
+            Self::OpenFolder1 => Some(Shortcut::new("1", false, false, true, true)), // Cmd+Alt+1
+            Self::OpenFolder2 => Some(Shortcut::new("2", false, false, true, true)),
+            Self::OpenFolder3 => Some(Shortcut::new("3", false, false, true, true)),
+            Self::OpenFolder4 => Some(Shortcut::new("4", false, false, true, true)),
+            Self::OpenFolder5 => Some(Shortcut::new("5", false, false, true, true)),
+            Self::OpenFolder6 => Some(Shortcut::new("6", false, false, true, true)),
+            Self::OpenFolder7 => Some(Shortcut::new("7", false, false, true, true)),
+            Self::OpenFolder8 => Some(Shortcut::new("8", false, false, true, true)),
+            Self::OpenFolder9 => Some(Shortcut::new("9", false, false, true, true)),
             // Other
             Self::Calculator => Some(Shortcut::new("C", false, false, false, false)), // C (bare)
             Self::Copy => Some(Shortcut::new("C", false, false, false, true)),       // Cmd+C
@@ -395,6 +400,9 @@ impl Action {
             // The momentary hold-to-zoom key is unset by default so it cannot
             // conflict with Z selecting the Zoom tool. Users can set one here.
             Self::Zoom => None,
+            // Bare X swaps the two drawing colours.
+            Self::SwapColors => Some(Shortcut::new("X", false, false, false, false)),
+            Self::ToolLassoDeprecated => None,
         }
     }
 
@@ -411,7 +419,7 @@ impl Action {
                 | Self::ToolText
                 | Self::ToolShape
                 | Self::ToolZoom
-                | Self::ToolLasso
+                | Self::ToolLassoDeprecated
                 | Self::Zoom
                 | Self::Calculator
                 | Self::ImportPdf
@@ -442,6 +450,7 @@ impl Action {
                 | Self::OpenFolder7
                 | Self::OpenFolder8
                 | Self::OpenFolder9
+                | Self::SwapColors
         )
     }
 
@@ -456,7 +465,7 @@ impl Action {
             Self::ToolEraser => Some(Tool::Eraser),
             Self::ToolEyedropper => Some(Tool::Eyedropper),
             Self::ToolZoom => Some(Tool::Zoom),
-            Self::ToolLasso => None, // Removed: Lasso is now part of Select tool
+            Self::ToolLassoDeprecated => None, // Removed: Lasso is now part of Select tool
             Self::ToolShape => Some(Tool::Shape(ShapeKind::Line)), // defaults to Line
             Self::ShapeLine => Some(Tool::Shape(ShapeKind::Line)),
             Self::ShapeDashedLine => Some(Tool::Shape(ShapeKind::DashedLine)),
@@ -466,6 +475,7 @@ impl Action {
             Self::ShapeRectangle => Some(Tool::Shape(ShapeKind::Rectangle)),
             Self::ShapeEllipse => Some(Tool::Shape(ShapeKind::Ellipse)),
             Self::ShapeAxes => Some(Tool::Shape(ShapeKind::Axes)),
+            Self::SwapColors => None,
             _ => None,
         }
     }
@@ -657,6 +667,8 @@ impl Settings {
                             }
                         }
                     }
+                    // Also remove the deprecated ToolLasso action if present.
+                    defaults.shortcuts.remove(&Action::ToolLassoDeprecated);
                     // Persist immediately so the migration happens only once.
                     let _ = defaults.save();
                 }

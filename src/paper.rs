@@ -35,6 +35,10 @@ pub struct Paper {
     pub kind: PaperKind,
     /// Distance between lines, in page units.
     pub spacing: f32,
+    /// Line thickness in page units (1 page unit = 1 screen point at 100% zoom).
+    /// Default 1.0 matches the original hardcoded stroke width.
+    #[serde(default = "default_line_thickness")]
+    pub line_thickness: f32,
     #[serde(
         serialize_with = "crate::serde_helpers::serialize_color32",
         deserialize_with = "crate::serde_helpers::deserialize_color32"
@@ -47,12 +51,17 @@ pub struct Paper {
     pub background: Color32,
 }
 
+fn default_line_thickness() -> f32 {
+    1.0
+}
+
 impl Default for Paper {
     fn default() -> Self {
         // The requested default look: dark mode, lined paper.
         Self {
             kind: PaperKind::Lined,
             spacing: 32.0,
+            line_thickness: default_line_thickness(),
             line_color: Color32::from_rgb(52, 56, 63),
             background: Color32::from_rgb(24, 26, 29),
         }
@@ -79,7 +88,9 @@ pub fn paint(painter: &Painter, viewport: Rect, camera: &Camera, paper: &Paper) 
     }
 
     let world = camera.visible_world(viewport);
-    let stroke = Stroke::new(1.0, paper.line_color);
+    let stroke = Stroke::new(paper.line_thickness, paper.line_color);
+    // Dot radius scales with line thickness; 1.3 was the old radius at thickness 1.0.
+    let dot_radius = 1.3 * paper.line_thickness;
 
     // Horizontal lines: needed by lined and graph paper.
     if matches!(paper.kind, PaperKind::Lined | PaperKind::Graph) {
@@ -116,7 +127,7 @@ pub fn paint(painter: &Painter, viewport: Rect, camera: &Camera, paper: &Paper) 
             for iy in first_y..=last_y {
                 let p = camera
                     .world_to_screen(pos2(ix as f32 * spacing, iy as f32 * spacing), viewport);
-                painter.circle_filled(p, 1.3, paper.line_color);
+                painter.circle_filled(p, dot_radius, paper.line_color);
             }
         }
     }

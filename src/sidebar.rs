@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use eframe::egui::{self, Context, Id, ScrollArea, TextEdit, Ui, Vec2};
+use eframe::egui::{self, Context, Frame, Id, ScrollArea, TextEdit, Ui, Vec2};
 
 use crate::paper::{Paper, PaperKind};
 use crate::settings::{Action, Settings};
@@ -306,41 +306,45 @@ impl SidebarState {
                             .map(|(f, p)| f == &folder_id && p == &page.id)
                             .unwrap_or(false);
 
-                        let _page_response = ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            let page_label = if page.title.is_empty() {
-                                "Untitled"
-                            } else {
-                                &page.title
-                            };
-                            let response = ui.selectable_label(is_this_page, page_label);
+                        let page_label = if page.title.is_empty() {
+                            "Untitled"
+                        } else {
+                            &page.title
+                        };
+                        let response = ui.selectable_label(is_this_page, page_label);
 
-                            // Context menu on the page name.
-                            response.context_menu(|ui| {
-                                if ui.button("Rename").clicked() {
-                                    rename_requests.push(RenameTarget::Page(
-                                        folder_id.clone(),
-                                        page.id.clone(),
-                                    ));
-                                    ui.close();
-                                }
-                                if ui.button("Delete").clicked() {
-                                    action_from_loop = Some(SidebarAction::DeletePage {
-                                        folder_id: folder_id.clone(),
-                                        page_id: page.id.clone(),
-                                    });
-                                    ui.close();
-                                }
-                            });
-
-                            // Double-click to load.
-                            if response.double_clicked() && !is_this_page {
-                                action_from_loop = Some(SidebarAction::LoadPage {
+                        // Context menu on the page name.
+                        response.context_menu(|ui| {
+                            if ui.button("Rename").clicked() {
+                                rename_requests.push(RenameTarget::Page(
+                                    folder_id.clone(),
+                                    page.id.clone(),
+                                ));
+                                ui.close();
+                            }
+                            if ui.button("Delete").clicked() {
+                                action_from_loop = Some(SidebarAction::DeletePage {
                                     folder_id: folder_id.clone(),
                                     page_id: page.id.clone(),
                                 });
+                                ui.close();
                             }
                         });
+
+                        // Single click to open (load) the page.
+                        if response.clicked() && !is_this_page {
+                            action_from_loop = Some(SidebarAction::LoadPage {
+                                folder_id: folder_id.clone(),
+                                page_id: page.id.clone(),
+                            });
+                        }
+                        // Double click to rename (same as folders).
+                        if response.double_clicked() {
+                            rename_requests.push(RenameTarget::Page(
+                                folder_id.clone(),
+                                page.id.clone(),
+                            ));
+                        }
                     }
 
                     // "New page" button at bottom of folder (kept for now).
@@ -420,6 +424,22 @@ impl SidebarState {
                 .inner;
             if spacing_changed {
                 self.current_paper.spacing = spacing;
+                *action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
+            }
+            ui.add_space(6.0);
+
+            // Line thickness slider.
+            ui.label("Line Thickness");
+            let mut thickness = self.current_paper.line_thickness;
+            let thickness_changed = ui
+                .scope(|ui| {
+                    ui.visuals_mut().widgets.inactive.bg_fill = crate::theme::FIELD_BORDER;
+                    ui.add(egui::Slider::new(&mut thickness, 0.5..=4.0).suffix("pt"))
+                        .changed()
+                })
+                .inner;
+            if thickness_changed {
+                self.current_paper.line_thickness = thickness;
                 *action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
             }
             ui.add_space(6.0);
@@ -667,107 +687,118 @@ impl SidebarState {
             .default_height(600.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
+                // Reserve space for the bottom buttons
+                let button_height = 40.0;
+                let spacing = 16.0;
+                let reserved_height = button_height + spacing + 8.0;
+
                 ui.add_space(8.0);
                 ui.heading("Keyboard Shortcuts");
                 ui.add_space(4.0);
-                ui.label("Click a shortcut, then press a key or combination (e.g. Shift+L, Cmd+Shift+1). Escape cancels.");
+                ui.label("Click a shortcut, then press a key or combination (e.g. Shift+L, Cmd+Alt+1). Escape cancels.");
                 ui.add_space(8.0);
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    // Tool shortcuts
-                    ui.strong("Tools");
-                    ui.add_space(4.0);
-                    for act in [
-                        Action::ToolPen,
-                        Action::ToolSelect,
-                        Action::ToolText,
-                        Action::ToolEraser,
-                        Action::ToolEyedropper,
-                        Action::ToolZoom,
-                        Action::ToolLasso,
-                        Action::ToolShape,
-                    ] {
-                        self.shortcut_row(ui, act, &mut action, settings);
-                    }
+                // Use the remaining space for the scroll area
+                let available_height = ui.available_height().max(100.0) - reserved_height;
 
-                    ui.add_space(12.0);
-                    // Brush shortcuts
-                    ui.strong("Brush");
-                    ui.add_space(4.0);
-                    for act in [Action::BrushSmaller, Action::BrushBigger] {
-                        self.shortcut_row(ui, act, &mut action, settings);
-                    }
+                egui::ScrollArea::vertical()
+                    .max_height(available_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // Tool shortcuts
+                        ui.strong("Tools");
+                        ui.add_space(4.0);
+                        for act in [
+                            Action::ToolPen,
+                            Action::ToolSelect,
+                            Action::ToolText,
+                            Action::ToolEraser,
+                            Action::ToolEyedropper,
+                            Action::ToolZoom,
+                            Action::ToolShape,
+                        ] {
+                            self.shortcut_row(ui, act, &mut action, settings);
+                        }
 
-                    ui.add_space(12.0);
-                    // Shape shortcuts
-                    ui.strong("Shapes");
-                    ui.add_space(4.0);
-                    for act in [
-                        Action::ShapeLine,
-                        Action::ShapeDashedLine,
-                        Action::ShapeDottedLine,
-                        Action::ShapeArrow,
-                        Action::ShapeDoubleArrow,
-                        Action::ShapeRectangle,
-                        Action::ShapeEllipse,
-                        Action::ShapeAxes,
-                    ] {
-                        self.shortcut_row(ui, act, &mut action, settings);
-                    }
+                        ui.add_space(12.0);
+                        // Brush shortcuts
+                        ui.strong("Brush");
+                        ui.add_space(4.0);
+                        for act in [Action::BrushSmaller, Action::BrushBigger] {
+                            self.shortcut_row(ui, act, &mut action, settings);
+                        }
 
-                    ui.add_space(12.0);
-                    // Import shortcuts
-                    ui.strong("Import");
-                    ui.add_space(4.0);
-                    for act in [Action::ImportPdf, Action::ImportImage] {
-                        self.shortcut_row(ui, act, &mut action, settings);
-                    }
+                        ui.add_space(12.0);
+                        // Shape shortcuts
+                        ui.strong("Shapes");
+                        ui.add_space(4.0);
+                        for act in [
+                            Action::ShapeLine,
+                            Action::ShapeDashedLine,
+                            Action::ShapeDottedLine,
+                            Action::ShapeArrow,
+                            Action::ShapeDoubleArrow,
+                            Action::ShapeRectangle,
+                            Action::ShapeEllipse,
+                            Action::ShapeAxes,
+                        ] {
+                            self.shortcut_row(ui, act, &mut action, settings);
+                        }
 
-                    ui.add_space(12.0);
-                    // Page/Folder navigation
-                    ui.strong("Pages & Folders");
-                    ui.add_space(4.0);
-                    for act in [
-                        Action::OpenPage1,
-                        Action::OpenPage2,
-                        Action::OpenPage3,
-                        Action::OpenPage4,
-                        Action::OpenPage5,
-                        Action::OpenPage6,
-                        Action::OpenPage7,
-                        Action::OpenPage8,
-                        Action::OpenPage9,
-                        Action::OpenFolder1,
-                        Action::OpenFolder2,
-                        Action::OpenFolder3,
-                        Action::OpenFolder4,
-                        Action::OpenFolder5,
-                        Action::OpenFolder6,
-                        Action::OpenFolder7,
-                        Action::OpenFolder8,
-                        Action::OpenFolder9,
-                    ] {
-                        self.shortcut_row(ui, act, &mut action, settings);
-                    }
+                        ui.add_space(12.0);
+                        // Import shortcuts
+                        ui.strong("Import");
+                        ui.add_space(4.0);
+                        for act in [Action::ImportPdf, Action::ImportImage] {
+                            self.shortcut_row(ui, act, &mut action, settings);
+                        }
 
-                    ui.add_space(12.0);
-                    // Other shortcuts
-                    ui.strong("Other");
-                    ui.add_space(4.0);
-                    for act in [
-                        Action::Calculator,
-                        Action::Undo,
-                        Action::Redo,
-                        Action::ResetZoom,
-                        Action::Delete,
-                        Action::Pan,
-                        Action::Zoom,
-                    ] {
-                        self.shortcut_row(ui, act, &mut action, settings);
-                    }
-                });
+                        ui.add_space(12.0);
+                        // Page/Folder navigation
+                        ui.strong("Pages & Folders");
+                        ui.add_space(4.0);
+                        for act in [
+                            Action::OpenPage1,
+                            Action::OpenPage2,
+                            Action::OpenPage3,
+                            Action::OpenPage4,
+                            Action::OpenPage5,
+                            Action::OpenPage6,
+                            Action::OpenPage7,
+                            Action::OpenPage8,
+                            Action::OpenPage9,
+                            Action::OpenFolder1,
+                            Action::OpenFolder2,
+                            Action::OpenFolder3,
+                            Action::OpenFolder4,
+                            Action::OpenFolder5,
+                            Action::OpenFolder6,
+                            Action::OpenFolder7,
+                            Action::OpenFolder8,
+                            Action::OpenFolder9,
+                        ] {
+                            self.shortcut_row(ui, act, &mut action, settings);
+                        }
 
-                ui.add_space(16.0);
+                        ui.add_space(12.0);
+                        // Other shortcuts
+                        ui.strong("Other");
+                        ui.add_space(4.0);
+                        for act in [
+                            Action::Calculator,
+                            Action::Undo,
+                            Action::Redo,
+                            Action::ResetZoom,
+                            Action::Delete,
+                            Action::Pan,
+                            Action::Zoom,
+                        ] {
+                            self.shortcut_row(ui, act, &mut action, settings);
+                        }
+                    });
+
+                // Bottom buttons - always visible
+                ui.add_space(spacing);
                 ui.separator();
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
