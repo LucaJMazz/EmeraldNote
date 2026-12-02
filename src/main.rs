@@ -10,6 +10,7 @@ pub mod calculator;
 pub mod canvas;
 pub mod document;
 pub mod fonts;
+pub mod icons;
 pub mod image_item;
 pub mod ink;
 pub mod paper;
@@ -22,6 +23,7 @@ pub mod shape;
 pub mod sidebar;
 pub mod storage;
 pub mod text;
+pub mod theme;
 
 use app::EmeraldNote;
 use fonts::load_fonts;
@@ -30,7 +32,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Emerald Note")
-            .with_inner_size([1200.0, 800.0])
+            .with_inner_size([1400.0, 800.0])
             .with_min_inner_size([640.0, 480.0]),
         ..Default::default()
     };

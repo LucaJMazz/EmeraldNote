@@ -2,6 +2,7 @@
 name = "emerald-note"
 version = "0.1.0"
 edition = "2024"
+build = "build.rs"
 
 [lib]
 path = "src/main.rs"
@@ -30,8 +31,19 @@ dirs = "6.0.0"
 # Image loading (PNG, JPEG, etc.)
 image = { version = "0.25.0", features = ["png", "jpeg", "gif", "bmp", "webp"] }
 
+# SVG rendering for icons (used at build time to convert SVGs to PNGs).
+resvg = { version = "0.38.0", default-features = false, features = ["raster-images"] }
+usvg = { version = "0.38.0", default-features = false, features = ["text", "system-fonts"] }
+tiny-skia = "0.8.0"
+
 # Clipboard access (cross-platform).
 arboard = "3.7.0"
+
+# Native file dialogs (for Import Image).
+rfd = "0.12.0"
+
+# Include assets at compile time.
+include_dir = "0.7.0"
 
 # Foundation types for macOS (MainThreadMarker, etc.)
 objc2-foundation = { version = "0.3.2", default-features = true }
@@ -48,6 +60,13 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSEvent",
     "block2",
 ] }
+
+# Build-time dependencies for converting SVGs to PNGs.
+[build-dependencies]
+resvg = { version = "0.38.0", default-features = false, features = ["raster-images"] }
+usvg = { version = "0.38.0", default-features = false, features = ["text", "system-fonts"] }
+tiny-skia = "0.8.0"
+image = { version = "0.25.0", features = ["png"] }
 
 # While we develop, Cargo compiles in "debug" mode, which is fast to build but
 # slow to run. A drawing app needs smooth frames, so we tell Cargo to optimise

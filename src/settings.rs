@@ -322,6 +322,22 @@ pub struct Settings {
     #[serde(default = "default_brush_pressure")]
     pub brush_pressure: f32,
 
+    /// Alias for brush_pressure (used in toolbar).
+    #[serde(skip)]
+    pub brush_sensitivity: f32,
+
+    /// Default text size for new text boxes (pt).
+    #[serde(default = "default_text_size")]
+    pub text_size_for_new: f32,
+
+    /// Default font family for new text boxes.
+    #[serde(default = "default_text_font")]
+    pub text_font_for_new: crate::fonts::TextFontFamily,
+
+    /// Default text colour for new text boxes.
+    #[serde(default = "default_text_colour", serialize_with = "serialize_color32", deserialize_with = "deserialize_color32")]
+    pub text_colour_for_new: Color32,
+
     /// Primary (foreground) brush colour.
     #[serde(default = "default_primary_color", serialize_with = "serialize_color32", deserialize_with = "deserialize_color32")]
     pub primary_color: Color32,
@@ -369,6 +385,19 @@ fn default_secondary_color() -> Color32 {
     Color32::from_rgb(40, 40, 40)
 }
 
+fn default_text_size() -> f32 {
+    22.0
+}
+
+fn default_text_font() -> crate::fonts::TextFontFamily {
+    crate::fonts::TextFontFamily::Sans
+}
+
+fn default_text_colour() -> Color32 {
+    // Light grey for new text
+    Color32::from_gray(232)
+}
+
 fn default_shortcuts() -> HashMap<Action, Shortcut> {
     let mut map = HashMap::new();
     for action in Action::ALL {
@@ -387,6 +416,10 @@ impl Default for Settings {
             autosave_interval_secs: 2.0,
             brush_size: default_brush_size(),
             brush_pressure: default_brush_pressure(),
+            brush_sensitivity: default_brush_pressure(),
+            text_size_for_new: default_text_size(),
+            text_font_for_new: default_text_font(),
+            text_colour_for_new: default_text_colour(),
             primary_color: default_primary_color(),
             secondary_color: default_secondary_color(),
             selected_color_index: 0,
@@ -411,6 +444,10 @@ impl Settings {
                 defaults.autosave_interval_secs = settings.autosave_interval_secs;
                 defaults.brush_size = settings.brush_size.clamp(1.0, 200.0);
                 defaults.brush_pressure = settings.brush_pressure.clamp(0.0, 1.0);
+                defaults.brush_sensitivity = settings.brush_pressure.clamp(0.0, 1.0);
+                defaults.text_size_for_new = settings.text_size_for_new.clamp(8.0, 144.0);
+                defaults.text_font_for_new = settings.text_font_for_new;
+                defaults.text_colour_for_new = settings.text_colour_for_new;
                 defaults.primary_color = settings.primary_color;
                 defaults.secondary_color = settings.secondary_color;
                 defaults.selected_color_index = settings.selected_color_index.min(1);

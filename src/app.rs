@@ -10,29 +10,31 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Color32, CursorIcon, Key, MouseWheelSource, MouseWheelUnit, Panel, PointerButton, Pos2, Rect, Vec2,
+    self, Color32, CursorIcon, Key, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect, Vec2,
 };
 
 use crate::calculator::Calculator;
 use crate::canvas::Camera;
 use crate::document::{Document, History, Item};
 use crate::fonts::TextFontFamily;
+use crate::icons;
 use crate::image_item::Image;
 use image::ImageReader;
 use crate::ink::{InkPoint, Stroke};
-use crate::paper::{self, Paper, PaperKind};
+use crate::paper::{self, Paper};
 use crate::pdf::open_pdf_items;
 use crate::pen;
 use crate::select::{self, Handle};
 use crate::settings::{Action, Settings, shortcut_held, shortcut_held_allow_shift, shortcut_pressed};
 use crate::shape::{Body, Shape, ShapeKind};
 use uuid::Uuid;
-use crate::sidebar::{SidebarAction, SidebarState};
+use crate::sidebar::{PanelSection, SidebarAction, SidebarState};
 use crate::storage::{
     create_folder, create_page, delete_folder, delete_page, folder_default_paper, load_page,
     rename_page, save_page, set_folder_default_paper,
 };
 use crate::text::{PADDING, TextBox};
+use crate::theme;
 
 /// Check if a point is inside a polygon using ray casting.
 pub fn point_in_polygon(point: Pos2, polygon: &[Pos2]) -> bool {
@@ -72,7 +74,7 @@ const INK: egui::Color32 = egui::Color32::from_rgb(90, 220, 170);
 const TEXT_COLOR: egui::Color32 = egui::Color32::from_gray(232);
 
 /// Colour of selection boxes and the editing outline.
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(120, 190, 255);
+const ACCENT: egui::Color32 = crate::theme::ACCENT;
 
 /// How many undo steps we keep. "Deep" history.
 const HISTORY_LIMIT: usize = 200;
@@ -270,6 +272,10 @@ pub struct EmeraldNote {
     eyedropper_armed_return: Option<Tool>,
     /// Sidebar state: folders, pages, current page settings.
     sidebar: SidebarState,
+    /// True when the side panel is visible.
+    side_panel_open: bool,
+    /// Which side panel the rail has selected.
+    active_panel: PanelSection,
     /// Current folder ID (for saving).
     current_folder_id: Option<String>,
     /// Current page ID (for saving).
@@ -381,7 +387,7 @@ pub fn clipboard_command(events: &[egui::Event]) -> Option<ClipboardCommand> {
 
 impl EmeraldNote {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        theme::apply(&cc.egui_ctx);
         // egui's own Cmd+0 / Cmd+plus shortcuts would fight with our canvas.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
@@ -470,6 +476,8 @@ impl EmeraldNote {
             eyedropper_armed: false,
             eyedropper_armed_return: None,
             sidebar,
+            side_panel_open: true,
+            active_panel: PanelSection::Folders,
             current_folder_id,
             current_page_id,
             settings,
@@ -499,298 +507,568 @@ impl EmeraldNote {
         }
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top_bar").show(ui, |ui| {
-            // Show toast if active
-            if let Some(ref toast) = self.toast {
-                if let Some(timer) = self.toast_timer {
-                    if timer.elapsed().as_secs_f32() < 4.0 {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            ui.colored_label(egui::Color32::from_rgb(255, 100, 100), toast);
-                        });
-                    } else {
-                        self.toast = None;
-                        self.toast_timer = None;
-                    }
-                }
-            }
-            ui.add_space(8.0);
-            // `horizontal_wrapped` lets the bar spill onto a second line
-            // instead of hiding buttons when the window is narrow.
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("Emerald Note");
-                ui.separator();
+    /// The narrow icon rail on the far left.
+    fn rail_ui(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(8.0);
+        ui.vertical_centered(|ui| {
+            for section in [
+                PanelSection::Folders,
+                PanelSection::PageSettings,
+                PanelSection::Settings,
+            ] {
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::Vec2::splat(theme::RAIL_BUTTON),
+                    egui::Sense::click(),
+                );
+                let active = self.side_panel_open && self.active_panel == section;
 
-                for (tool, name, hint) in [
-                    (Tool::Pen, "Pen", "Draw ink"),
-                    (Tool::Select, "Select", "Click an item to pick it"),
-                    (
-                        Tool::Text,
-                        "Text",
-                        "Click to type, or click a box to edit it",
-                    ),
-                    (Tool::Eraser, "Eraser", "Delete whole items"),
-                    (Tool::Zoom, "Zoom", "Click and drag to zoom"),
-                ] {
-                    if ui
-                        .selectable_label(self.tool == tool, name)
-                        .on_hover_text(hint)
-                        .clicked()
-                        && self.tool != tool
-                    {
-                        self.choose_tool(tool);
-                    }
-                }
-
-                ui.separator();
-                if ui
-                    .selectable_label(self.show_brush_panel, "Brush")
-                    .on_hover_text("Brush size and pressure sensitivity")
-                    .clicked()
-                {
-                    self.show_brush_panel = !self.show_brush_panel;
-                }
-
-                ui.separator();
-                // Color squares (primary in front, secondary behind)
-                let primary_color = self.settings.primary_color;
-                let secondary_color = self.settings.secondary_color;
-                let selected = self.settings.selected_color_index;
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    // Secondary color square (behind, offset)
-                    let sec_rect = ui.allocate_response(
-                        egui::vec2(24.0, 24.0),
-                        egui::Sense::click(),
-                    ).rect;
-                    ui.painter().rect_filled(
-                        sec_rect.translate(egui::vec2(4.0, 4.0)),
-                        3.0,
-                        secondary_color,
-                    );
-                    ui.painter().rect_stroke(
-                        sec_rect.translate(egui::vec2(4.0, 4.0)),
-                        3.0,
-                        egui::Stroke::new(1.0, egui::Color32::from_gray(100)),
-                        egui::StrokeKind::Middle,
-                    );
-                    // Primary color square (in front)
-                    let pri_rect = ui.allocate_response(
-                        egui::vec2(24.0, 24.0),
-                        egui::Sense::click(),
-                    ).rect;
-                    ui.painter().rect_filled(pri_rect, 3.0, primary_color);
-                    ui.painter().rect_stroke(
-                        pri_rect,
-                        3.0,
-                        if selected == 0 {
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 200, 255))
-                        } else {
-                            egui::Stroke::new(1.0, egui::Color32::from_gray(100))
-                        },
-                        egui::StrokeKind::Middle,
-                    );
-                    // Swap arrow
-                    let swap_rect = ui.allocate_response(
-                        egui::vec2(20.0, 24.0),
-                        egui::Sense::click(),
-                    ).rect;
-                    ui.painter().text(
-                        swap_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "⇄",
-                        egui::FontId::proportional(16.0),
-                        egui::Color32::from_gray(200),
-                    );
-                    // Handle clicks
-                    let pri_response = ui.interact(pri_rect, ui.scope_id().with("primary_color"), egui::Sense::click());
-                    let sec_response = ui.interact(sec_rect, ui.scope_id().with("secondary_color"), egui::Sense::click());
-                    let swap_response = ui.interact(swap_rect, ui.scope_id().with("swap_colors"), egui::Sense::click());
-                    if pri_response.clicked() {
-                        self.settings.selected_color_index = 0;
-                        self.open_color_picker_for_selected();
-                    }
-                    if sec_response.clicked() {
-                        self.settings.selected_color_index = 1;
-                        self.open_color_picker_for_selected();
-                    }
-                    if swap_response.clicked() {
-                        self.swap_colors();
-                    }
-                });
-                ui.separator();
-
-                // Text color button
-                if ui
-                    .button("Text Color")
-                    .on_hover_text("Set color for selected text or new text")
-                    .clicked()
-                {
-                    self.color_picker_target = ColorPickerTarget::Text;
-                    self.open_color_picker_for_selected();
-                }
-                ui.separator();
-
-                // Font size control
-                ui.label("Size");
-                if let Some(edit) = &mut self.editing {
-                    ui.add(egui::DragValue::new(&mut edit.font_size)
-                        .speed(0.5)
-                        .range(8.0..=144.0)
-                        .suffix("pt"));
-                } else if !self.selected.is_empty() {
-                    // Show size control for selected text boxes
-                    let mut size = 0.0;
-                    let mut first = true;
-                    for item in &self.doc.items {
-                        if self.selected.contains(&item.id()) {
-                            if let Item::Text(text) = &**item {
-                                if first {
-                                    size = text.font_size;
-                                    first = false;
-                                }
-                            }
-                        }
-                    }
-                    let mut new_size = size;
-                    if ui.add(egui::DragValue::new(&mut new_size)
-                        .speed(0.5)
-                        .range(8.0..=144.0)
-                        .suffix("pt"))
-                        .changed() {
-                        for item in &mut self.doc.items {
-                            if self.selected.contains(&item.id()) {
-                                if let Item::Text(text) = Arc::make_mut(item) {
-                                    text.font_size = new_size;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                ui.separator();
-
-                // Font family selector
-                ui.label("Font");
-                let current_family = if let Some(edit) = &self.editing {
-                    edit.font_family
-                } else if !self.selected.is_empty() {
-                    // Show first selected text box's font
-                    let mut family = TextFontFamily::Sans;
-                    let mut first = true;
-                    for item in &self.doc.items {
-                        if self.selected.contains(&item.id()) {
-                            if let Item::Text(text) = &**item {
-                                if first {
-                                    family = text.font_family;
-                                    first = false;
-                                }
-                            }
-                        }
-                    }
-                    family
+                let fill = if active {
+                    Some(theme::HIGHLIGHT)
+                } else if response.hovered() {
+                    Some(theme::HOVER)
                 } else {
-                    TextFontFamily::Sans
+                    None
                 };
-                let mut new_family = current_family;
-                egui::ComboBox::from_id_salt("font_family")
-                    .selected_text(current_family.name())
-                    .show_ui(ui, |ui| {
-                        for family in TextFontFamily::ALL {
-                            ui.selectable_value(&mut new_family, family, family.name());
+                if let Some(fill) = fill {
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(8), fill);
+                }
+
+                let icon_rect = rect.shrink(4.0);
+                let ctx = ui.ctx();
+                match section {
+                    PanelSection::Folders => icons::document(ctx, ui.painter(), icon_rect),
+                    PanelSection::PageSettings => {
+                        let cutout = fill.unwrap_or(theme::CHROME);
+                        icons::notebook(ctx, ui.painter(), icon_rect, cutout);
+                    }
+                    PanelSection::Settings => {
+                        let cutout = fill.unwrap_or(theme::CHROME);
+                        icons::gear(ctx, ui.painter(), icon_rect, cutout);
+                    }
+                }
+
+                if response
+                    .on_hover_text(section.title())
+                    .clicked()
+                {
+                    if active {
+                        // Clicking the open icon hides the panel and clears its highlight.
+                        self.side_panel_open = false;
+                    } else {
+                        // Clicking another icon switches; clicking while hidden opens.
+                        self.active_panel = section;
+                        self.side_panel_open = true;
+                    }
+                }
+
+                ui.add_space(theme::RAIL_ROW_HEIGHT - theme::RAIL_BUTTON);
+            }
+        });
+    }
+
+    /// A small floating error message that does not change the toolbar height.
+    fn toast_overlay(&mut self, ctx: &egui::Context) {
+        let Some(toast) = self.toast.clone() else {
+            return;
+        };
+        let Some(timer) = self.toast_timer else {
+            self.toast = None;
+            return;
+        };
+        if timer.elapsed().as_secs_f32() >= 4.0 {
+            self.toast = None;
+            self.toast_timer = None;
+            return;
+        }
+
+        egui::Area::new(egui::Id::new("emerald_toast"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, theme::TOOLBAR_HEIGHT + 12.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_black_alpha(210))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.colored_label(theme::ERROR, toast);
+                    });
+            });
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top_bar")
+            .exact_size(theme::TOOLBAR_HEIGHT)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::CHROME)
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 10,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("toolbar_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // One fixed-height row that scrolls sideways in narrow windows.
+                        ui.horizontal_centered(|ui| {
+                            ui.visuals_mut().selection.bg_fill = theme::TOOL_SELECTED;
+                            ui.spacing_mut().item_spacing.x = 4.0;
+
+                            // Logo
+                            let (logo_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(theme::LOGO_SIZE),
+                                egui::Sense::hover(),
+                            );
+                            let ctx = ui.ctx();
+                            icons::logo(ctx, ui.painter(), logo_rect);
+                            ui.add_space(12.0);
+
+                            // Tool buttons (icon-based)
+                            let tool_button_size = theme::TOOL_BUTTON;
+                            let icon_size = tool_button_size * 0.55;
+
+                            // Pen
+                            if self.tool_button(ui, "Pen", icons::pen, icon_size, tool_button_size,
+                                self.tool == Tool::Pen, "Pen (Cmd+P)") {
+                                self.choose_tool(Tool::Pen);
+                            }
+                            // Eraser
+                            if self.tool_button(ui, "Eraser", icons::eraser, icon_size, tool_button_size,
+                                self.tool == Tool::Eraser, "Eraser (Cmd+E)") {
+                                self.choose_tool(Tool::Eraser);
+                            }
+                            // Select (Hand)
+                            if self.tool_button(ui, "Select", icons::hand, icon_size, tool_button_size,
+                                self.tool == Tool::Select, "Select (V)") {
+                                self.choose_tool(Tool::Select);
+                            }
+                            // Text
+                            if self.tool_button(ui, "Text", icons::text, icon_size, tool_button_size,
+                                self.tool == Tool::Text, "Text (Cmd+T)") {
+                                self.choose_tool(Tool::Text);
+                            }
+                            // Zoom
+                            if self.tool_button(ui, "Zoom", icons::zoom, icon_size, tool_button_size,
+                                self.tool == Tool::Zoom, "Zoom (Z)") {
+                                self.choose_tool(Tool::Zoom);
+                            }
+                            // Shapes
+                            if self.tool_button(ui, "Shapes", icons::shapes, icon_size, tool_button_size,
+                                matches!(self.tool, Tool::Shape(_)), "Shapes") {
+                                self.choose_tool(Tool::Shape(ShapeKind::Rectangle));
+                            }
+                            // Calculator
+                            if self.tool_button(ui, "Calculator", icons::calculator, icon_size, tool_button_size,
+                                self.calculator.visible, "Calculator (C)") {
+                                self.calculator.toggle();
+                            }
+                            // Undo
+                            if self.tool_button(ui, "Undo", icons::undo, icon_size, tool_button_size,
+                                false, "Undo (Cmd+Z)") {
+                                self.undo();
+                            }
+                            // Redo
+                            if self.tool_button(ui, "Redo", icons::redo, icon_size, tool_button_size,
+                                false, "Redo (Cmd+Shift+Z)") {
+                                self.redo();
+                            }
+                            // Import PDF
+                            if self.tool_button(ui, "Import PDF", icons::import_pdf, icon_size, tool_button_size,
+                                false, "Import PDF") {
+                                if let Some(folder_id) = &self.current_folder_id {
+                                    let center = self.camera.center;
+                                    match open_pdf_items(folder_id, center) {
+                                        Ok(items) => {
+                                            self.history.record(self.doc.clone());
+                                            for item in items {
+                                                self.doc.items.push(Arc::new(item));
+                                            }
+                                            self.sidebar.dirty = true;
+                                        }
+                                        Err(e) => {
+                                            self.toast = Some(format!("Failed to open PDF: {}", e));
+                                            self.toast_timer = Some(std::time::Instant::now());
+                                        }
+                                    }
+                                } else {
+                                    self.toast = Some("No folder selected".to_string());
+                                    self.toast_timer = Some(std::time::Instant::now());
+                                }
+                            }
+                            // Import Image (new)
+                            if self.tool_button(ui, "Import Image", icons::import_image, icon_size, tool_button_size,
+                                false, "Import Image") {
+                                self.open_image_picker();
+                            }
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+
+                            // Colour squares (always visible)
+                            self.colour_squares_ui(ui);
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            // Tool settings row (dynamic based on selected tool)
+                            self.tool_settings_ui(ui);
+                        });
+                    });
+            });
+    }
+
+    /// Draw a tool button with icon. Returns true if clicked.
+    fn tool_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        _name: &str,
+        draw_fn: fn(&egui::Context, &egui::Painter, egui::Rect),
+        icon_size: f32,
+        button_size: f32,
+        active: bool,
+        tooltip: &str,
+    ) -> bool {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::Vec2::splat(button_size),
+            egui::Sense::click(),
+        );
+
+        // Background
+        let fill = if active {
+            Some(theme::TOOL_SELECTED)
+        } else if response.hovered() {
+            Some(theme::HOVER)
+        } else {
+            None
+        };
+        let stroke = if active {
+            egui::Stroke::new(1.5, theme::ACCENT)
+        } else if response.hovered() {
+            egui::Stroke::new(1.0, theme::TOOL_BORDER_SELECTED)
+        } else {
+            egui::Stroke::new(1.0, theme::TOOL_BORDER)
+        };
+
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(rect, egui::CornerRadius::same(8), fill);
+        }
+        ui.painter().rect_stroke(rect, egui::CornerRadius::same(8), stroke, egui::StrokeKind::Middle);
+
+        // Icon centered
+        let icon_rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(icon_size));
+        let ctx = ui.ctx();
+        draw_fn(ctx, ui.painter(), icon_rect);
+
+        response.on_hover_text(tooltip).clicked()
+    }
+
+    /// Colour squares UI (primary in front, secondary behind, swap button)
+    fn colour_squares_ui(&mut self, ui: &mut egui::Ui) {
+        let primary_color = self.settings.primary_color;
+        let secondary_color = self.settings.secondary_color;
+        let selected = self.settings.selected_color_index;
+        let swatch = theme::COLOR_SWATCH;
+
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            // Secondary color square (behind, offset down-right)
+            let (sec_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(swatch), egui::Sense::click());
+            ui.painter().rect_filled(
+                sec_rect.translate(egui::vec2(3.0, 3.0)),
+                3.0,
+                secondary_color,
+            );
+            ui.painter().rect_stroke(
+                sec_rect.translate(egui::vec2(3.0, 3.0)),
+                3.0,
+                if selected == 1 {
+                    egui::Stroke::new(1.5, theme::ACCENT)
+                } else {
+                    egui::Stroke::new(1.0, theme::FIELD_BORDER)
+                },
+                egui::StrokeKind::Middle,
+            );
+            // Primary color square (in front, offset up-left)
+            let (pri_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(swatch), egui::Sense::click());
+            ui.painter().rect_filled(pri_rect, 3.0, primary_color);
+            ui.painter().rect_stroke(
+                pri_rect,
+                3.0,
+                if selected == 0 {
+                    egui::Stroke::new(1.5, theme::ACCENT)
+                } else {
+                    egui::Stroke::new(1.0, theme::FIELD_BORDER)
+                },
+                egui::StrokeKind::Middle,
+            );
+            // Swap button
+            let (swap_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, swatch), egui::Sense::click());
+            let ctx = ui.ctx();
+            icons::swap_colors(ctx, ui.painter(), swap_rect.shrink(3.0));
+
+            // Handle clicks
+            let pri_response = ui.interact(pri_rect, ui.id().with("primary_color"), egui::Sense::click());
+            let sec_response = ui.interact(sec_rect, ui.id().with("secondary_color"), egui::Sense::click());
+            let swap_response = ui.interact(swap_rect, ui.id().with("swap_colors"), egui::Sense::click());
+            if pri_response.clicked() {
+                self.settings.selected_color_index = 0;
+                self.open_color_picker_for_selected();
+            }
+            if sec_response.clicked() {
+                self.settings.selected_color_index = 1;
+                self.open_color_picker_for_selected();
+            }
+            if swap_response.clicked() {
+                self.swap_colors();
+            }
+        });
+    }
+
+    /// Tool settings row - shows only the settings for the currently selected tool.
+    fn tool_settings_ui(&mut self, ui: &mut egui::Ui) {
+        match self.tool {
+            Tool::Pen => self.pen_settings_ui(ui),
+            Tool::Text => self.text_settings_ui(ui),
+            Tool::Shape(_) => self.shape_settings_ui(ui),
+            Tool::Zoom => self.zoom_settings_ui(ui),
+            Tool::Eraser | Tool::Select | Tool::Eyedropper => {
+                // No settings for these tools
+            }
+        }
+    }
+
+    /// Pen settings: Size, Sensitivity
+    fn pen_settings_ui(&mut self, ui: &mut egui::Ui) {
+        // Size
+        ui.label("Size");
+        let mut size = self.settings.brush_size;
+        ui.add(egui::DragValue::new(&mut size)
+            .speed(0.2)
+            .range(1.0..=64.0)
+            .suffix("pt"))
+            .on_hover_text("Brush size (shortcut: [ / ] or Opt+Cmd drag)")
+            .changed();
+        if size != self.settings.brush_size {
+            self.settings.brush_size = size;
+            let _ = self.settings.save();
+        }
+
+        ui.add_space(8.0);
+        // Sensitivity
+        ui.label("Sensitivity");
+        let mut sens = self.settings.brush_sensitivity;
+        ui.add(egui::DragValue::new(&mut sens)
+            .speed(0.01)
+            .range(0.1..=1.0)
+            .suffix("x"))
+            .on_hover_text("Pressure sensitivity")
+            .changed();
+        if sens != self.settings.brush_sensitivity {
+            self.settings.brush_sensitivity = sens;
+            let _ = self.settings.save();
+        }
+    }
+
+    /// Text settings: Size, Font dropdown, Text colour
+    fn text_settings_ui(&mut self, ui: &mut egui::Ui) {
+        // Size
+        ui.label("Size");
+        let mut size = if let Some(edit) = &mut self.editing {
+            edit.font_size
+        } else {
+            self.settings.text_size_for_new
+        };
+        let response = ui.add(egui::DragValue::new(&mut size)
+            .speed(0.5)
+            .range(8.0..=144.0)
+            .suffix("pt"));
+        if response.changed() {
+            if let Some(edit) = &mut self.editing {
+                edit.font_size = size;
+            } else {
+                self.settings.text_size_for_new = size;
+            }
+        }
+
+        ui.add_space(8.0);
+        // Font dropdown
+        ui.label("Font");
+        let current_family = if let Some(edit) = &self.editing {
+            edit.font_family
+        } else {
+            self.settings.text_font_for_new
+        };
+        let mut new_family = current_family;
+        egui::ComboBox::from_id_salt("toolbar_font_family")
+            .selected_text(current_family.name())
+            .width(100.0)
+            .show_ui(ui, |ui| {
+                for family in TextFontFamily::ALL {
+                    ui.selectable_value(&mut new_family, family, family.name());
+                }
+            });
+        if new_family != current_family {
+            if let Some(edit) = &mut self.editing {
+                edit.font_family = new_family;
+            } else {
+                self.settings.text_font_for_new = new_family;
+            }
+        }
+
+        ui.add_space(8.0);
+        // Text colour
+        ui.label("Text colour");
+        let (colour_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(theme::COLOR_SWATCH), egui::Sense::click());
+        let text_colour = if let Some(edit) = &self.editing {
+            edit.color
+        } else {
+            self.settings.text_colour_for_new
+        };
+        ui.painter().rect_filled(colour_rect, 3.0, text_colour);
+        ui.painter().rect_stroke(colour_rect, 3.0,
+            egui::Stroke::new(1.0, theme::FIELD_BORDER),
+            egui::StrokeKind::Middle);
+        let response = ui.interact(colour_rect, ui.id().with("text_colour"), egui::Sense::click());
+        if response.clicked() {
+            self.color_picker_target = ColorPickerTarget::Text;
+            self.open_color_picker_for_selected();
+        }
+    }
+
+    /// Shape settings: Shape dropdown with icons, Width
+    fn shape_settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("Shape");
+        let current_kind = match self.tool {
+            Tool::Shape(k) => k,
+            _ => ShapeKind::Rectangle,
+        };
+        let mut new_kind = current_kind;
+        let dropdown_width = 130.0;
+        egui::ComboBox::from_id_salt("toolbar_shape_kind")
+            .selected_text(current_kind.label())
+            .width(dropdown_width)
+            .show_ui(ui, |ui| {
+                for kind in ShapeKind::ALL {
+                    ui.horizontal(|ui| {
+                        // Small icon
+                        let (icon_r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+                        match kind {
+                            ShapeKind::Line => icons::line(ui.painter(), icon_r),
+                            ShapeKind::DashedLine => icons::dashed_line(ui.painter(), icon_r),
+                            ShapeKind::DottedLine => icons::dotted_line(ui.painter(), icon_r),
+                            ShapeKind::Arrow => icons::arrow(ui.painter(), icon_r),
+                            ShapeKind::DoubleArrow => icons::double_arrow(ui.painter(), icon_r),
+                            ShapeKind::Rectangle => icons::rectangle(ui.painter(), icon_r),
+                            ShapeKind::Ellipse => icons::ellipse(ui.painter(), icon_r),
+                            ShapeKind::Axes => icons::axes(ui.painter(), icon_r),
+                        }
+                        ui.add_space(6.0);
+                        if ui.selectable_label(current_kind == kind, kind.label()).clicked() {
+                            new_kind = kind;
                         }
                     });
-                // Apply font family change
-                if new_family != current_family {
-                    if let Some(edit) = &mut self.editing {
-                        edit.font_family = new_family;
-                    } else if !self.selected.is_empty() {
-                        for item in &mut self.doc.items {
-                            if self.selected.contains(&item.id()) {
-                                if let Item::Text(text) = Arc::make_mut(item) {
-                                    text.font_family = new_family;
-                                }
-                            }
-                        }
+                }
+            });
+        if new_kind != current_kind {
+            self.choose_tool(Tool::Shape(new_kind));
+        }
+
+        ui.add_space(8.0);
+        // Width (same as brush size)
+        ui.label("Width");
+        let mut width = self.settings.brush_size;
+        let response = ui.add(egui::DragValue::new(&mut width)
+            .speed(0.2)
+            .range(1.0..=64.0)
+            .suffix("pt"));
+        if response.changed() {
+            self.settings.brush_size = width;
+            let _ = self.settings.save();
+        }
+    }
+
+    /// Zoom settings: - / % / + (Cmd+0 resets)
+    fn zoom_settings_ui(&mut self, ui: &mut egui::Ui) {
+        if ui.small_button("-").on_hover_text("Zoom out").clicked() {
+            self.camera.zoom_center(1.0 / 1.25);
+        }
+        ui.add_space(4.0);
+        ui.monospace(format!("{:>4.0}%", self.camera.zoom * 100.0));
+        ui.add_space(4.0);
+        if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+            self.camera.zoom_center(1.25);
+        }
+        ui.add_space(4.0);
+        ui.label("(Cmd+0 reset)").on_hover_text("Reset zoom to 100% (Cmd+0)");
+    }
+
+    /// Open image file picker and insert at center of view
+    fn open_image_picker(&mut self) {
+        // Use native file dialog to pick an image
+        let file_dialog = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff"])
+            .set_title("Import Image");
+        if let Some(path) = file_dialog.pick_file() {
+            // Copy to assets folder and create Image item
+            if let Some(folder_id) = &self.current_folder_id {
+                let center = self.camera.center;
+                match self.import_image_file(folder_id, &path, center) {
+                    Ok(image) => {
+                        self.history.record(self.doc.clone());
+                        self.doc.items.push(Arc::new(crate::document::Item::Image(image)));
+                        self.sidebar.dirty = true;
                     }
-                }
-
-                ui.separator();
-                ui.label("Shapes");
-                for kind in ShapeKind::ALL {
-                    if ui
-                        .selectable_label(self.tool == Tool::Shape(kind), kind.label())
-                        .on_hover_text(kind.hint())
-                        .clicked()
-                        && self.tool != Tool::Shape(kind)
-                    {
-                        self.choose_tool(Tool::Shape(kind));
-                    }
-                }
-
-                ui.separator();
-                if ui.button("-").on_hover_text("Zoom out").clicked() {
-                    self.camera.zoom_center(1.0 / 1.25);
-                }
-                ui.monospace(format!("{:>4.0}%", self.camera.zoom * 100.0));
-                if ui.button("+").on_hover_text("Zoom in").clicked() {
-                    self.camera.zoom_center(1.25);
-                }
-
-                ui.separator();
-                if ui
-                    .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
-                    .on_hover_text("Cmd+Z")
-                    .clicked()
-                {
-                    self.undo();
-                }
-                if ui
-                    .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
-                    .on_hover_text("Cmd+Shift+Z")
-                    .clicked()
-                {
-                    self.redo();
-                }
-
-                ui.separator();
-                if ui
-                    .button("Calculator")
-                    .on_hover_text("Scientific calculator (shortcut: =)")
-                    .clicked()
-                {
-                    self.calculator.toggle();
-                }
-                if ui
-                    .button("Open PDF")
-                    .on_hover_text("Open PDF file (pages appear on page)")
-                    .clicked()
-                {
-                    if let Some(folder_id) = &self.current_folder_id {
-                        let center = self.camera.center;
-                        match open_pdf_items(folder_id, center) {
-                            Ok(items) => {
-                                self.history.record(self.doc.clone());
-                                for item in items {
-                                    self.doc.items.push(Arc::new(item));
-                                }
-                                self.sidebar.dirty = true;
-                            }
-                            Err(e) => {
-                                self.toast = Some(format!("Failed to open PDF: {}", e));
-                                self.toast_timer = Some(std::time::Instant::now());
-                            }
-                        }
-                    } else {
-                        self.toast = Some("No folder selected".to_string());
+                    Err(e) => {
+                        self.toast = Some(format!("Failed to import image: {}", e));
                         self.toast_timer = Some(std::time::Instant::now());
                     }
                 }
-            });
-            ui.add_space(8.0);
-        });
+            } else {
+                self.toast = Some("No folder selected".to_string());
+                self.toast_timer = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// Import an image file: copy to assets folder and create Image item
+    fn import_image_file(
+        &self,
+        folder_id: &str,
+        src_path: &std::path::Path,
+        pos: Pos2,
+    ) -> Result<crate::image_item::Image, String> {
+        use image::GenericImageView;
+        use std::fs;
+        use uuid::Uuid;
+
+        // Load image to get dimensions
+        let img = image::open(src_path).map_err(|e| format!("Failed to load image: {}", e))?;
+        let (orig_w, orig_h) = img.dimensions();
+
+        // Create assets directory
+        let assets_dir = crate::storage::notes_root().join(folder_id).join("assets");
+        fs::create_dir_all(&assets_dir).map_err(|e| format!("Failed to create assets dir: {}", e))?;
+
+        // Generate unique filename
+        let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let filename = format!("{}.{}", Uuid::new_v4(), ext);
+        let dest_path = assets_dir.join(&filename);
+
+        // Copy file
+        fs::copy(src_path, &dest_path).map_err(|e| format!("Failed to copy image: {}", e))?;
+
+        // Create Image item with relative path
+        let rel_path = format!("assets/{}", filename);
+        Ok(crate::image_item::Image::new(rel_path, pos, orig_w as f32, orig_h as f32))
     }
 
     /// The small floating brush panel: size and pressure sensitivity.
@@ -4592,24 +4870,38 @@ impl eframe::App for EmeraldNote {
             }
         }
 
-        // Sidebar on the left.
-        let sidebar_action = {
-            let mut action = None;
-            let ctx = ui.ctx().clone();
-            Panel::left("sidebar")
-                .resizable(true)
-                .default_size(260.0)
-                .min_size(200.0)
-                .max_size(400.0)
-                .show(ui, |ui| {
-                    action = self.sidebar.ui(ui, &ctx, &self.settings);
-                });
-            action
-        };
+        // Narrow icon rail, full height.
+        egui::Panel::left("rail")
+            .exact_size(theme::RAIL_WIDTH)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(theme::CHROME))
+            .show(ui, |ui| {
+                self.rail_ui(ui);
+            });
 
-        // Handle sidebar actions.
-        if let Some(action) = sidebar_action {
-            self.handle_sidebar_action(action);
+        // Side panel, full height, directly right of the rail.
+        if self.side_panel_open {
+            let mut sidebar_action = None;
+            let ctx = ui.ctx().clone();
+            let section = self.active_panel;
+            egui::Panel::left("side_panel")
+                .exact_size(theme::PANEL_WIDTH)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE.fill(theme::CHROME).inner_margin(egui::Margin {
+                        left: 10,
+                        right: 8,
+                        top: 19,
+                        bottom: 8,
+                    }),
+                )
+                .show(ui, |ui| {
+                    sidebar_action = self.sidebar.ui(ui, &ctx, &self.settings, section);
+                });
+
+            if let Some(action) = sidebar_action {
+                self.handle_sidebar_action(action);
+            }
         }
 
         // Handle shortcut editing: if a shortcut is being edited, listen for key press.
@@ -4661,10 +4953,13 @@ impl eframe::App for EmeraldNote {
         }
 
         self.top_bar(ui);
+        self.toast_overlay(ui.ctx());
         self.brush_panel(ui.ctx());
         self.color_picker_panel(ui.ctx());
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
             let (response, painter) =
                 ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
             let viewport = response.rect;
@@ -4779,6 +5074,22 @@ impl eframe::App for EmeraldNote {
             }
 
             paper::paint(&painter, viewport, &self.camera, &self.paper);
+
+            // Soft shadow falling from the toolbar onto the top of the page.
+            let bands = 12;
+            for i in 0..bands {
+                let t = i as f32 / bands as f32;
+                let alpha = (72.0 * (1.0 - t)) as u8;
+                let y = viewport.top() + i as f32 * 1.2;
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(viewport.left(), y),
+                        egui::pos2(viewport.right(), y + 1.3),
+                    ),
+                    0.0,
+                    egui::Color32::from_black_alpha(alpha),
+                );
+            }
 
             let edited_id = self.editing.as_ref().and_then(|edit| edit.id);
             for item in self.doc.items.iter() {
@@ -4970,14 +5281,6 @@ impl eframe::App for EmeraldNote {
                     }
                 }
             }
-
-            painter.text(
-                viewport.left_bottom() + egui::vec2(16.0, -14.0),
-                egui::Align2::LEFT_BOTTOM,
-                "Shapes: pick one, then drag to draw it.   Select: drag to move, squares resize, round knob rotates, Delete removes\n                 Text: click to type, Esc or click away to finish   Eraser: sweep to delete whole items\n                 Brush: [ smaller, ] bigger, Option+Cmd-drag left/right to resize\n                 Space + drag: pan   pinch or wheel: zoom   Cmd+Z: undo   Cmd+0: reset zoom",
-                egui::FontId::proportional(13.0),
-                egui::Color32::from_gray(120),
-            );
 
             // Show the calculator panel (it renders as a floating window).
             if let Some(insert_text) = self.calculator.show(ui.ctx(), viewport) {

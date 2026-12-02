@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use eframe::egui::{self, Color32, Context, Id, RichText, ScrollArea, TextEdit, Ui, Vec2};
+use eframe::egui::{self, Context, Id, ScrollArea, TextEdit, Ui, Vec2};
 
 use crate::paper::{Paper, PaperKind};
 use crate::settings::{Action, Settings};
@@ -64,6 +64,29 @@ pub enum SidebarAction {
 pub enum ColorPickerTarget {
     PageColour,
     LineColour,
+}
+
+/// Which group of controls the side panel is showing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PanelSection {
+    /// Folder and page tree.
+    #[default]
+    Folders,
+    /// Paper settings for the open page.
+    PageSettings,
+    /// App settings.
+    Settings,
+}
+
+impl PanelSection {
+    /// Title shown at the top of the panel.
+    pub fn title(self) -> &'static str {
+        match self {
+            PanelSection::Folders => "Folders",
+            PanelSection::PageSettings => "Page Settings",
+            PanelSection::Settings => "Settings",
+        }
+    }
 }
 
 /// What we're renaming (if any).
@@ -161,280 +184,26 @@ impl SidebarState {
     }
 
     /// Show the sidebar UI. Returns any action the app should take.
-    pub fn ui(&mut self, ui: &mut Ui, ctx: &Context, settings: &Settings) -> Option<SidebarAction> {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        settings: &Settings,
+        section: PanelSection,
+    ) -> Option<SidebarAction> {
         let mut action = None;
 
-        // Left panel: folders and pages.
-        ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.heading(
-                RichText::new("Folders")
-                    .size(14.0)
-                    .color(Color32::from_gray(180)),
-            );
-            ui.add_space(4.0);
-
-            // "New folder" button.
-            if ui.button("+ New Folder").clicked() {
-                self.show_new_folder_dialog = true;
-                self.new_folder_name = String::new();
-            }
-            ui.add_space(8.0);
-
-            // We need to handle the folder list without borrowing self mutably
-            // while also mutating individual folders. We'll collect the indices
-            // of folders that need expansion changes, then apply them after.
-            let mut expand_changes = Vec::new();
-            let mut rename_requests = Vec::new();
-            let mut action_from_loop = None;
-
-            for i in 0..self.folders.len() {
-                let folder_id = self.folders[i].meta.id.clone();
-                let is_selected = self
-                    .selected_page
-                    .as_ref()
-                    .map(|(f, _)| f == &folder_id)
-                    .unwrap_or(false);
-                let expanded = self.folders[i].expanded;
-
-                // Folder header with expand/collapse.
-                let _header_response = ui.horizontal(|ui| {
-                    let toggle_text = if expanded { "▼" } else { "▶" };
-                    if ui.small_button(toggle_text).clicked() {
-                        expand_changes.push((i, !expanded));
-                    }
-
-                    let name_response =
-                        ui.selectable_label(is_selected, &self.folders[i].meta.name);
-
-                    // Context menu on the folder name.
-                    name_response.context_menu(|ui| {
-                        if ui.button("Rename").clicked() {
-                            rename_requests.push(RenameTarget::Folder(folder_id.clone()));
-                            ui.close();
-                        }
-                        if ui.button("Delete").clicked() {
-                            action_from_loop = Some(SidebarAction::DeleteFolder {
-                                folder_id: folder_id.clone(),
-                            });
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Set as default paper").clicked() {
-                            action_from_loop = Some(SidebarAction::UpdateFolderDefaultPaper {
-                                folder_id: folder_id.clone(),
-                                paper: self.current_paper.clone(),
-                            });
-                            ui.close();
-                        }
-                    });
-
-                    // Double-click to rename.
-                    if name_response.double_clicked() {
-                        rename_requests.push(RenameTarget::Folder(folder_id.clone()));
-                    }
-                });
-
-                // Pages inside the folder.
-                if expanded {
-                    ui.indent("folder_pages", |ui| {
-                        for page in &self.folders[i].pages {
-                            let is_this_page = self
-                                .selected_page
-                                .as_ref()
-                                .map(|(f, p)| f == &folder_id && p == &page.id)
-                                .unwrap_or(false);
-
-                            let _page_response = ui.horizontal(|ui| {
-                                ui.add_space(8.0);
-                                let page_label = if page.title.is_empty() {
-                                    "Untitled"
-                                } else {
-                                    &page.title
-                                };
-                                let response = ui.selectable_label(is_this_page, page_label);
-
-                                // Context menu on the page name.
-                                response.context_menu(|ui| {
-                                    if ui.button("Rename").clicked() {
-                                        rename_requests.push(RenameTarget::Page(
-                                            folder_id.clone(),
-                                            page.id.clone(),
-                                        ));
-                                        ui.close();
-                                    }
-                                    if ui.button("Delete").clicked() {
-                                        action_from_loop = Some(SidebarAction::DeletePage {
-                                            folder_id: folder_id.clone(),
-                                            page_id: page.id.clone(),
-                                        });
-                                        ui.close();
-                                    }
-                                });
-
-                                // Double-click to load.
-                                if response.double_clicked() && !is_this_page {
-                                    action_from_loop = Some(SidebarAction::LoadPage {
-                                        folder_id: folder_id.clone(),
-                                        page_id: page.id.clone(),
-                                    });
-                                }
-                            });
-                        }
-
-                        // "New page" button at bottom of folder.
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            if ui.small_button("+ New Page").clicked() {
-                                action_from_loop = Some(SidebarAction::ShowNewPageDialog {
-                                    folder_id: folder_id.clone(),
-                                });
-                            }
-                        });
-                    });
-                }
-            }
-
-            // Apply expand changes.
-            for (i, expanded) in expand_changes {
-                if i < self.folders.len() {
-                    self.folders[i].expanded = expanded;
-                    let folder_id = self.folders[i].meta.id.clone();
-                    if expanded {
-                        self.expanded_folders.insert(folder_id);
-                    } else {
-                        self.expanded_folders.remove(&folder_id);
-                    }
-                }
-            }
-
-            // Apply rename requests (only one at a time).
-            if let Some(target) = rename_requests.first() {
-                self.start_rename(target.clone());
-            }
-
-            // Return action from loop if any.
-            if let Some(a) = action_from_loop {
-                action = Some(a);
-            }
-
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            // Page settings for the current page.
-            if self.current_page_id.is_some() {
-                ui.heading(
-                    RichText::new("Page Settings")
-                        .size(14.0)
-                        .color(Color32::from_gray(180)),
-                );
+        // The panel scrolls; its background is painted by the app shell.
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 ui.add_space(4.0);
-
-                // Paper type dropdown.
-                ui.label("Paper type");
-                egui::ComboBox::from_id_salt("sidebar_paper_kind")
-                    .selected_text(self.current_paper.kind.label())
-                    .show_ui(ui, |ui| {
-                        for kind in PaperKind::ALL {
-                            if ui
-                                .selectable_value(&mut self.current_paper.kind, kind, kind.label())
-                                .clicked()
-                            {
-                                action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
-                            }
-                        }
-                    });
-                ui.add_space(4.0);
-
-                // Line spacing slider.
-                ui.label("Line spacing");
-                let mut spacing = self.current_paper.spacing;
-                if ui
-                    .add(egui::Slider::new(&mut spacing, 16.0..=64.0))
-                    .changed()
-                {
-                    self.current_paper.spacing = spacing;
-                    action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
+                match section {
+                    PanelSection::Folders => self.folders_panel(ui, &mut action),
+                    PanelSection::PageSettings => self.page_settings_panel(ui, &mut action),
+                    PanelSection::Settings => self.settings_panel(ui, &mut action),
                 }
-                ui.add_space(4.0);
-
-                // Line color picker.
-                ui.label("Line color");
-                let line_rect = ui.allocate_response(
-                    egui::vec2(24.0, 24.0),
-                    egui::Sense::click(),
-                ).rect;
-                ui.painter().rect_filled(line_rect, 3.0, self.current_paper.line_color);
-                ui.painter().rect_stroke(
-                    line_rect,
-                    3.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(100)),
-                    egui::StrokeKind::Middle,
-                );
-                if ui.interact(line_rect, ui.id().with("line_color_box"), egui::Sense::click()).clicked() {
-                    action = Some(SidebarAction::OpenColorPicker { target: ColorPickerTarget::LineColour });
-                }
-                ui.add_space(4.0);
-
-                // Background color picker.
-                ui.label("Background color");
-                let bg_rect = ui.allocate_response(
-                    egui::vec2(24.0, 24.0),
-                    egui::Sense::click(),
-                ).rect;
-                ui.painter().rect_filled(bg_rect, 3.0, self.current_paper.background);
-                ui.painter().rect_stroke(
-                    bg_rect,
-                    3.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(100)),
-                    egui::StrokeKind::Middle,
-                );
-                if ui.interact(bg_rect, ui.id().with("bg_color_box"), egui::Sense::click()).clicked() {
-                    action = Some(SidebarAction::OpenColorPicker { target: ColorPickerTarget::PageColour });
-                }
-
-                // Reset to default button.
-                ui.add_space(8.0);
-                if ui.button("Reset to default").clicked() {
-                    self.current_paper = Paper::default();
-                    action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
-                }
-                ui.add_space(4.0);
-
-                // Apply to folder default button.
-                ui.add_space(8.0);
-                if let Some(folder_id) = &self.current_folder_id {
-                    if ui.button("Set as folder default").clicked() {
-                        action = Some(SidebarAction::UpdateFolderDefaultPaper {
-                            folder_id: folder_id.clone(),
-                            paper: self.current_paper.clone(),
-                        });
-                    }
-                }
-            }
-
-            // Settings section.
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.heading(
-                RichText::new("Settings")
-                    .size(14.0)
-                    .color(Color32::from_gray(180)),
-            );
-            ui.add_space(4.0);
-
-            if ui.button("Keyboard Shortcuts").clicked() {
-                action = Some(SidebarAction::ShowSettingsDialog);
-            }
-            ui.add_space(4.0);
-
-            if ui.button("Reset All Shortcuts").clicked() {
-                action = Some(SidebarAction::ResetAllShortcuts);
-            }
-        });
+            });
 
         // Dialogs (render on top).
         if self.show_new_folder_dialog {
@@ -459,6 +228,278 @@ impl SidebarState {
         }
 
         action
+    }
+
+    /// The folder and page tree.
+    fn folders_panel(&mut self, ui: &mut Ui, action: &mut Option<SidebarAction>) {
+        ui.heading("Folders");
+        ui.add_space(8.0);
+
+        // Kept for now; the right-click menu replaces this in the Folders stage.
+        if ui.button("+ New Folder").clicked() {
+            self.show_new_folder_dialog = true;
+            self.new_folder_name = String::new();
+        }
+        ui.add_space(8.0);
+
+        // We need to handle the folder list without borrowing self mutably
+        // while also mutating individual folders. We'll collect the indices
+        // of folders that need expansion changes, then apply them after.
+        let mut expand_changes = Vec::new();
+        let mut rename_requests = Vec::new();
+        let mut action_from_loop = None;
+
+        for i in 0..self.folders.len() {
+            let folder_id = self.folders[i].meta.id.clone();
+            let is_selected = self
+                .selected_page
+                .as_ref()
+                .map(|(f, _)| f == &folder_id)
+                .unwrap_or(false);
+            let expanded = self.folders[i].expanded;
+
+            // Folder header with expand/collapse.
+            let _header_response = ui.horizontal(|ui| {
+                // Temporary text chevrons; the Folders stage draws the real ones.
+                let toggle_text = if expanded { "v" } else { ">" };
+                if ui.small_button(toggle_text).clicked() {
+                    expand_changes.push((i, !expanded));
+                }
+
+                let name_response = ui.selectable_label(is_selected, &self.folders[i].meta.name);
+
+                // Context menu on the folder name.
+                name_response.context_menu(|ui| {
+                    if ui.button("Rename").clicked() {
+                        rename_requests.push(RenameTarget::Folder(folder_id.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Delete").clicked() {
+                        action_from_loop = Some(SidebarAction::DeleteFolder {
+                            folder_id: folder_id.clone(),
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Set as default paper").clicked() {
+                        action_from_loop = Some(SidebarAction::UpdateFolderDefaultPaper {
+                            folder_id: folder_id.clone(),
+                            paper: self.current_paper.clone(),
+                        });
+                        ui.close();
+                    }
+                });
+
+                // Double-click to rename.
+                if name_response.double_clicked() {
+                    rename_requests.push(RenameTarget::Folder(folder_id.clone()));
+                }
+            });
+
+            // Pages inside the folder.
+            if expanded {
+                ui.indent("folder_pages", |ui| {
+                    for page in &self.folders[i].pages {
+                        let is_this_page = self
+                            .selected_page
+                            .as_ref()
+                            .map(|(f, p)| f == &folder_id && p == &page.id)
+                            .unwrap_or(false);
+
+                        let _page_response = ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            let page_label = if page.title.is_empty() {
+                                "Untitled"
+                            } else {
+                                &page.title
+                            };
+                            let response = ui.selectable_label(is_this_page, page_label);
+
+                            // Context menu on the page name.
+                            response.context_menu(|ui| {
+                                if ui.button("Rename").clicked() {
+                                    rename_requests.push(RenameTarget::Page(
+                                        folder_id.clone(),
+                                        page.id.clone(),
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button("Delete").clicked() {
+                                    action_from_loop = Some(SidebarAction::DeletePage {
+                                        folder_id: folder_id.clone(),
+                                        page_id: page.id.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            });
+
+                            // Double-click to load.
+                            if response.double_clicked() && !is_this_page {
+                                action_from_loop = Some(SidebarAction::LoadPage {
+                                    folder_id: folder_id.clone(),
+                                    page_id: page.id.clone(),
+                                });
+                            }
+                        });
+                    }
+
+                    // "New page" button at bottom of folder (kept for now).
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        if ui.small_button("+ New Page").clicked() {
+                            action_from_loop = Some(SidebarAction::ShowNewPageDialog {
+                                folder_id: folder_id.clone(),
+                            });
+                        }
+                    });
+                });
+            }
+        }
+
+        // Apply expand changes.
+        for (i, expanded) in expand_changes {
+            if i < self.folders.len() {
+                self.folders[i].expanded = expanded;
+                let folder_id = self.folders[i].meta.id.clone();
+                if expanded {
+                    self.expanded_folders.insert(folder_id);
+                } else {
+                    self.expanded_folders.remove(&folder_id);
+                }
+            }
+        }
+
+        // Apply rename requests (only one at a time).
+        if let Some(target) = rename_requests.first() {
+            self.start_rename(target.clone());
+        }
+
+        if let Some(a) = action_from_loop {
+            *action = Some(a);
+        }
+    }
+
+    /// Paper settings for the page that is currently open.
+    fn page_settings_panel(&mut self, ui: &mut Ui, action: &mut Option<SidebarAction>) {
+        ui.heading("Page Settings");
+        ui.add_space(8.0);
+
+        if self.current_page_id.is_some() {
+            // Paper texture dropdown.
+            ui.label("Paper Texture");
+            egui::ComboBox::from_id_salt("sidebar_paper_kind")
+                .selected_text(self.current_paper.kind.label())
+                .show_ui(ui, |ui| {
+                    for kind in PaperKind::ALL {
+                        if ui
+                            .selectable_value(&mut self.current_paper.kind, kind, kind.label())
+                            .clicked()
+                        {
+                            *action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+
+            // Line spacing slider.
+            ui.label("Line Spacing");
+            let mut spacing = self.current_paper.spacing;
+            // The side panel is narrow, so keep the slider track short enough
+            // that its value box is not clipped on the right.
+            ui.spacing_mut().slider_width = 84.0;
+            ui.spacing_mut().slider_rail_height = 3.0;
+            let spacing_changed = ui
+                .scope(|ui| {
+                    // The global inactive fill is the panel colour, which would
+                    // make the rail invisible. Brighten it only around this slider.
+                    ui.visuals_mut().widgets.inactive.bg_fill = crate::theme::FIELD_BORDER;
+                    ui.add(egui::Slider::new(&mut spacing, 16.0..=64.0))
+                        .changed()
+                })
+                .inner;
+            if spacing_changed {
+                self.current_paper.spacing = spacing;
+                *action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
+            }
+            ui.add_space(6.0);
+
+            // Line colour picker.
+            ui.label("Line Colour");
+            let line_rect = ui
+                .allocate_response(egui::vec2(24.0, 24.0), egui::Sense::click())
+                .rect;
+            ui.painter()
+                .rect_filled(line_rect, 4.0, self.current_paper.line_color);
+            ui.painter().rect_stroke(
+                line_rect,
+                4.0,
+                egui::Stroke::new(1.0, crate::theme::FIELD_BORDER),
+                egui::StrokeKind::Middle,
+            );
+            if ui
+                .interact(line_rect, ui.id().with("line_color_box"), egui::Sense::click())
+                .clicked()
+            {
+                *action = Some(SidebarAction::OpenColorPicker {
+                    target: ColorPickerTarget::LineColour,
+                });
+            }
+            ui.add_space(6.0);
+
+            // Page background colour picker.
+            ui.label("Page Colour");
+            let bg_rect = ui
+                .allocate_response(egui::vec2(24.0, 24.0), egui::Sense::click())
+                .rect;
+            ui.painter()
+                .rect_filled(bg_rect, 4.0, self.current_paper.background);
+            ui.painter().rect_stroke(
+                bg_rect,
+                4.0,
+                egui::Stroke::new(1.0, crate::theme::FIELD_BORDER),
+                egui::StrokeKind::Middle,
+            );
+            if ui
+                .interact(bg_rect, ui.id().with("bg_color_box"), egui::Sense::click())
+                .clicked()
+            {
+                *action = Some(SidebarAction::OpenColorPicker {
+                    target: ColorPickerTarget::PageColour,
+                });
+            }
+
+            ui.add_space(10.0);
+            if ui.button("Reset to Defaults").clicked() {
+                self.current_paper = Paper::default();
+                *action = Some(SidebarAction::UpdatePaper(self.current_paper.clone()));
+            }
+            ui.add_space(4.0);
+
+            if let Some(folder_id) = &self.current_folder_id {
+                if ui.button("Set as Page Default").clicked() {
+                    *action = Some(SidebarAction::UpdateFolderDefaultPaper {
+                        folder_id: folder_id.clone(),
+                        paper: self.current_paper.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// App-wide settings. The shortcut editor itself opens as a window.
+    fn settings_panel(&mut self, ui: &mut Ui, action: &mut Option<SidebarAction>) {
+        ui.heading("Settings");
+        ui.add_space(8.0);
+
+        if ui.button("Keyboard Shortcuts").clicked() {
+            *action = Some(SidebarAction::ShowSettingsDialog);
+        }
+        ui.add_space(4.0);
+
+        if ui.button("Reset All Shortcuts").clicked() {
+            *action = Some(SidebarAction::ResetAllShortcuts);
+        }
     }
 
     fn start_rename(&mut self, target: RenameTarget) {
@@ -746,7 +787,7 @@ impl SidebarState {
 
                 // Button to clear shortcut (always available).
                 if ui
-                    .small_button("✕")
+                    .small_button("×")
                     .on_hover_text("Clear shortcut (uses default)")
                     .clicked()
                 {
