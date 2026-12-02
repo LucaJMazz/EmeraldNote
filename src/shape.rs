@@ -469,18 +469,16 @@ impl Shape {
                         paint_dotted_segment(painter, viewport, screen[0], screen[1], spacing, radius, color);
                     }
                     ShapeKind::Arrow => {
-                        painter.line_segment([screen[0], screen[1]], stroke);
-                        paint_arrow_head(painter, screen[1], screen[0], stroke);
+                        draw_arrow(painter, screen[0], screen[1], width, color, false, false, viewport);
                     }
                     ShapeKind::DoubleArrow => {
-                        painter.line_segment([screen[0], screen[1]], stroke);
-                        paint_arrow_head(painter, screen[0], screen[1], stroke);
-                        paint_arrow_head(painter, screen[1], screen[0], stroke);
+                        draw_arrow(painter, screen[0], screen[1], width, color, true, false, viewport);
                     }
                     ShapeKind::Rectangle => {
                         painter.add(EguiShape::closed_line(screen, stroke));
                     }
                     ShapeKind::Axes => {
+                        // Axes use simple line segments with arrow heads at positive ends
                         painter.line_segment([screen[0], screen[1]], stroke);
                         painter.line_segment([screen[2], screen[3]], stroke);
                         paint_arrow_head(painter, screen[1], screen[0], stroke);
@@ -509,7 +507,92 @@ impl Shape {
     }
 }
 
-/// Draw the two little wings that make an arrow head at `tip`.
+/// Draw an arrow (single or double) with filled triangular heads.
+///
+/// Design:
+/// - Head is a filled triangle, not thick strokes.
+/// - Shaft ends at base of head with tiny overlap.
+/// - Head length = 4.5 × width + 8, capped at 45% of total length.
+/// - Head half-width = 0.42 × head length (~46° tip).
+/// - Heads are solid even for dashed/dotted shafts.
+fn draw_arrow(
+    painter: &Painter,
+    from: Pos2,
+    to: Pos2,
+    width: f32,
+    color: Color32,
+    double: bool,
+    dashed: bool,
+    viewport: Rect,
+) {
+    let along = to - from;
+    let length = along.length();
+    if length < 1.0 {
+        return;
+    }
+
+    let direction = along / length;
+    let normal = Vec2::new(-direction.y, direction.x);
+
+    // Head dimensions in screen points
+    let head_len = (width * 4.5 + 8.0).min(length * 0.45);
+    let head_half_width = head_len * 0.42;
+
+    // Base of head triangle (where shaft meets head)
+    let head_base = to - direction * head_len;
+    let left_wing = head_base + normal * head_half_width;
+    let right_wing = head_base - normal * head_half_width;
+
+    // Shaft ends at head base with tiny overlap to avoid gap
+    let shaft_end = to - direction * (head_len - width * 0.5);
+    let shaft_start = from;
+
+    if double {
+        // Double arrow: head at both ends, shaft shortened at both
+        let head_base2 = from + direction * head_len;
+        let left_wing2 = head_base2 + normal * head_half_width;
+        let right_wing2 = head_base2 - normal * head_half_width;
+        let shaft_start2 = from + direction * (head_len - width * 0.5);
+
+        if dashed {
+            // Dashed shaft only, heads solid
+            let shaft_stroke = LineStroke::new(width, color);
+            paint_dashed_segment(painter, viewport, shaft_start2, shaft_end, 12.0 * width, 8.0 * width, shaft_stroke);
+        } else {
+            painter.line_segment([shaft_start2, shaft_end], LineStroke::new(width, color));
+        }
+
+        // Heads (solid, filled triangles)
+        let head_color = color;
+        painter.add(EguiShape::convex_polygon(
+            vec![to, left_wing, right_wing],
+            head_color,
+            LineStroke::NONE,
+        ));
+        painter.add(EguiShape::convex_polygon(
+            vec![from, right_wing2, left_wing2],
+            head_color,
+            LineStroke::NONE,
+        ));
+    } else {
+        // Single arrow
+        if dashed {
+            let shaft_stroke = LineStroke::new(width, color);
+            paint_dashed_segment(painter, viewport, shaft_start, shaft_end, 12.0 * width, 8.0 * width, shaft_stroke);
+        } else {
+            painter.line_segment([shaft_start, shaft_end], LineStroke::new(width, color));
+        }
+
+        // Head (solid, filled triangle)
+        painter.add(EguiShape::convex_polygon(
+            vec![to, left_wing, right_wing],
+            color,
+            LineStroke::NONE,
+        ));
+    }
+}
+
+/// Legacy arrow head for axes (two stroke wings).
 fn paint_arrow_head(painter: &Painter, tip: Pos2, from: Pos2, stroke: LineStroke) {
     let along = tip - from;
     let length = along.length();

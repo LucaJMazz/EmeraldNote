@@ -260,9 +260,46 @@ impl SidebarState {
 
             // Folder header with expand/collapse.
             let _header_response = ui.horizontal(|ui| {
-                // Temporary text chevrons; the Folders stage draws the real ones.
-                let toggle_text = if expanded { "v" } else { ">" };
-                if ui.small_button(toggle_text).clicked() {
+                // Chevron icon: no button outline, just the icon.
+                // Drawn slightly wider, in ICON color, brighter on hover.
+                let chevron_size = 14.0;
+                let (chevron_rect, chevron_response) = ui.allocate_exact_size(
+                    egui::Vec2::new(chevron_size, chevron_size),
+                    egui::Sense::click(),
+                );
+                let is_hovered = chevron_response.hovered();
+                let color = if is_hovered {
+                    egui::Color32::from_rgb(0xC0, 0xC0, 0xC0) // brighter on hover
+                } else {
+                    crate::theme::ICON // #9C9C9C
+                };
+                let center = chevron_rect.center();
+                let half_w = chevron_size * 0.35;
+                let half_h = chevron_size * 0.25;
+                if expanded {
+                    // Down chevron (v)
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![
+                            center + egui::Vec2::new(-half_w, -half_h),
+                            center + egui::Vec2::new(half_w, -half_h),
+                            center + egui::Vec2::new(0.0, half_h),
+                        ],
+                        color,
+                        egui::Stroke::NONE,
+                    ));
+                } else {
+                    // Right chevron (>)
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![
+                            center + egui::Vec2::new(-half_w, -half_h),
+                            center + egui::Vec2::new(half_w, 0.0),
+                            center + egui::Vec2::new(-half_w, half_h),
+                        ],
+                        color,
+                        egui::Stroke::NONE,
+                    ));
+                }
+                if chevron_response.clicked() {
                     expand_changes.push((i, !expanded));
                 }
 

@@ -3449,7 +3449,22 @@ impl EmeraldNote {
         // Cursor feedback.
         let brush_resizing = self.drag_mode == DragMode::BrushSize
             || (self.tool == Tool::Pen && input.modifiers.alt && input.modifiers.command);
-        let cursor = if brush_resizing {
+        
+        // If a transform drag is active, its cursor takes priority and persists
+        // for the entire drag, even when pointer moves off the handle.
+        let cursor = if let Some(drag) = &self.transform {
+            match drag.kind {
+                TransformKind::Move => CursorIcon::Move,
+                TransformKind::Resize(handle) => handle.cursor(),
+                TransformKind::Rotate => CursorIcon::Grabbing,
+            }
+        } else if let Some(group_drag) = &self.group_transform {
+            match group_drag.kind {
+                TransformKind::Move => CursorIcon::Move,
+                TransformKind::Resize(handle) => handle.cursor(),
+                TransformKind::Rotate => CursorIcon::Grabbing,
+            }
+        } else if brush_resizing {
             CursorIcon::ResizeHorizontal
         } else if space_held {
             if response.dragged() {
@@ -3459,12 +3474,6 @@ impl EmeraldNote {
             }
         } else if z_held {
             CursorIcon::ZoomIn
-        } else if let Some(drag) = &self.transform {
-            match drag.kind {
-                TransformKind::Move => CursorIcon::Move,
-                TransformKind::Resize(handle) => handle.cursor(),
-                TransformKind::Rotate => CursorIcon::Grabbing,
-            }
         } else if self.tool == Tool::Select && (response.hovered() || response.dragged()) {
             ui.input(|i| i.pointer.hover_pos())
                 .map(|pos| self.hover_cursor(ui.ctx(), pos, viewport))
@@ -3476,6 +3485,9 @@ impl EmeraldNote {
         } else if self.tool == Tool::Zoom && (response.hovered() || response.dragged()) {
             CursorIcon::ZoomIn
         } else if matches!(self.tool, Tool::Shape(_)) && response.hovered() {
+            CursorIcon::Crosshair
+        } else if self.tool == Tool::Pen && (response.hovered() || response.dragged()) {
+            // Pen tool: show brush size circle cursor over canvas
             CursorIcon::Crosshair
         } else {
             CursorIcon::Default
