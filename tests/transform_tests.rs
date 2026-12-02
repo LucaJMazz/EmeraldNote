@@ -110,8 +110,9 @@ fn image_scale_local_preserves_rotation() {
     assert!((img.height - 100.0).abs() < 1e-6, "height not doubled");
     // Visual center should stay the same when scaling around it
     let visual_center_after = img.visual_center();
-    assert!((visual_center_after.x - visual_center_before.x).abs() < 1e-6);
-    assert!((visual_center_after.y - visual_center_before.y).abs() < 1e-6);
+    // Use relaxed tolerance for f32 floating-point error in trig computations
+    assert!((visual_center_after.x - visual_center_before.x).abs() < 1e-4);
+    assert!((visual_center_after.y - visual_center_before.y).abs() < 1e-4);
 }
 
 #[test]

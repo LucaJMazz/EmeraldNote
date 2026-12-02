@@ -360,14 +360,43 @@ impl Shape {
             return;
         }
         
-        // Transform anchor to local (unrotated) space
-        let (sin, cos) = (-rotation).sin_cos();
-        let local_anchor = center + Vec2::new(
-            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
+        let (sin, cos) = rotation.sin_cos();
+        // Anchor in local space (relative to center): rotate (anchor - center) by -rotation
+        let dx = anchor.x - center.x;
+        let dy = anchor.y - center.y;
+        let local_anchor = Pos2::new(
+            dx * cos + dy * sin,
+            -dx * sin + dy * cos,
         );
-        // Scale in local space
-        self.scale(local_anchor, sx, sy);
+        
+        match &mut self.body {
+            Body::Points(points) => {
+                for point in points {
+                    // World to local: rotate (point - center) by -rotation
+                    let dx = point.x - center.x;
+                    let dy = point.y - center.y;
+                    let local = Pos2::new(
+                        dx * cos + dy * sin,
+                        -dx * sin + dy * cos,
+                    );
+                    // Scale in local space (all coordinates relative to center)
+                    let scaled_local = Pos2::new(
+                        local_anchor.x + (local.x - local_anchor.x) * sx,
+                        local_anchor.y + (local.y - local_anchor.y) * sy,
+                    );
+                    // Local to world: rotate by +rotation
+                    *point = Pos2::new(
+                        center.x + scaled_local.x * cos - scaled_local.y * sin,
+                        center.y + scaled_local.x * sin + scaled_local.y * cos,
+                    );
+                }
+            }
+            Body::Ellipse { center: _, u, v } => {
+                // For ellipses, scale the axis vectors in local space
+                *u = *u * sx;
+                *v = *v * sy;
+            }
+        }
     }
 
     /// Ensure the shape's points form a valid, non-degenerate shape.
@@ -482,20 +511,20 @@ impl Shape {
                         paint_dotted_segment(painter, viewport, screen[0], screen[1], spacing, radius, color);
                     }
                     ShapeKind::Arrow => {
-                        draw_arrow(painter, screen[0], screen[1], width, color, false, false, viewport);
+                        draw_arrow(painter, screen[0], screen[1], self.line_width, camera.zoom, color, false, false, viewport);
                     }
                     ShapeKind::DoubleArrow => {
-                        draw_arrow(painter, screen[0], screen[1], width, color, true, false, viewport);
+                        draw_arrow(painter, screen[0], screen[1], self.line_width, camera.zoom, color, true, false, viewport);
                     }
                     ShapeKind::Rectangle => {
                         painter.add(EguiShape::closed_line(screen, stroke));
                     }
                     ShapeKind::Axes => {
-                        // Axes use simple line segments with arrow heads at positive ends
+                        // Axes use simple line segments with arrow heads at positive ends (using filled triangles)
                         painter.line_segment([screen[0], screen[1]], stroke);
                         painter.line_segment([screen[2], screen[3]], stroke);
-                        paint_arrow_head(painter, screen[1], screen[0], stroke);
-                        paint_arrow_head(painter, screen[3], screen[2], stroke);
+                        draw_arrow(painter, screen[0], screen[1], self.line_width, camera.zoom, color, false, false, viewport);
+                        draw_arrow(painter, screen[2], screen[3], self.line_width, camera.zoom, color, false, false, viewport);
                     }
                     // Ellipse uses Body::Ellipse body type, but handle gracefully if it somehow ends up here.
                     ShapeKind::Ellipse => {}
@@ -532,7 +561,8 @@ fn draw_arrow(
     painter: &Painter,
     from: Pos2,
     to: Pos2,
-    width: f32,
+    line_width_page: f32,
+    zoom: f32,
     color: Color32,
     double: bool,
     dashed: bool,
@@ -547,9 +577,13 @@ fn draw_arrow(
     let direction = along / length;
     let normal = Vec2::new(-direction.y, direction.x);
 
-    // Head dimensions in screen points
-    let head_len = (width * 4.5 + 8.0).min(length * 0.45);
+    // Head dimensions in PAGE UNITS (design spec), then convert to screen points
+    let head_len_page = (line_width_page * 4.5 + 8.0).min(length / zoom * 0.45);
+    let head_len = head_len_page * zoom;
     let head_half_width = head_len * 0.42;
+
+    // Shaft width in screen points
+    let width = line_width_page * zoom;
 
     // Base of head triangle (where shaft meets head)
     let head_base = to - direction * head_len;

@@ -144,15 +144,36 @@ impl Image {
             self.scale(anchor, sx, sy);
             return;
         }
-        // Transform anchor to local (unrotated) space
         let center = self.visual_center();
-        let (sin, cos) = (-self.rotation).sin_cos();
-        let local_anchor = center + Vec2::new(
-            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
+        let (sin, cos) = self.rotation.sin_cos();
+        // Anchor in local space (relative to center): rotate (anchor - center) by -rotation
+        let dx = anchor.x - center.x;
+        let dy = anchor.y - center.y;
+        let local_anchor = Pos2::new(
+            dx * cos + dy * sin,
+            -dx * sin + dy * cos,
         );
-        // Scale in local space
-        self.scale(local_anchor, sx, sy);
+        // Image's local origin (pos) in local space (relative to center)
+        let dx = self.pos.x - center.x;
+        let dy = self.pos.y - center.y;
+        let local_pos = Pos2::new(
+            dx * cos + dy * sin,
+            -dx * sin + dy * cos,
+        );
+        // Scale in local space: new_local_pos = local_anchor + (local_pos - local_anchor) * s
+        let new_local_pos = Pos2::new(
+            local_anchor.x + (local_pos.x - local_anchor.x) * sx,
+            local_anchor.y + (local_pos.y - local_anchor.y) * sy,
+        );
+        let new_width = self.width * sx;
+        let new_height = self.height * sy;
+        // Local to world: rotate by +rotation
+        self.pos = Pos2::new(
+            center.x + new_local_pos.x * cos - new_local_pos.y * sin,
+            center.y + new_local_pos.x * sin + new_local_pos.y * cos,
+        );
+        self.width = new_width;
+        self.height = new_height;
     }
 
     /// Rotate around pivot.
