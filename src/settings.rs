@@ -16,6 +16,10 @@ fn settings_path() -> PathBuf {
     crate::storage::notes_root().join(".settings.json")
 }
 
+/// Bumped whenever the default keybind scheme changes in a way that must not
+/// be overridden by an older saved file.
+pub const SHORTCUT_SCHEME_VERSION: u32 = 2;
+
 /// A keyboard shortcut: key + optional modifiers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Shortcut {
@@ -40,10 +44,9 @@ impl Shortcut {
         }
     }
 
-    /// Parse a human-readable string like "Cmd+P" or "Shift+Delete".
-    #[allow(dead_code)]
+    /// Parse a human-readable string like "Cmd+P", "Shift+L" or "Cmd+Shift+1".
     pub fn parse(s: &str) -> Option<Self> {
-        let ctrl = false;
+        let mut ctrl = false;
         let mut shift = false;
         let mut alt = false;
         let mut meta = false;
@@ -52,16 +55,28 @@ impl Shortcut {
         for part in s.split('+') {
             let part = part.trim().to_lowercase();
             match part.as_str() {
-                "ctrl" | "control" | "cmd" | "command" | "meta" => meta = true,
+                "ctrl" | "control" => ctrl = true,
+                "cmd" | "command" | "meta" => meta = true,
                 "shift" => shift = true,
                 "alt" | "option" => alt = true,
-                _ => key = part.to_uppercase(),
+                "" => {}
+                _ => key = part,
             }
         }
 
         if key.is_empty() {
             return None;
         }
+
+        // Normalise single letters to the names `Key::from_name` expects, while
+        // leaving numbers, punctuation and key names such as "Space" alone.
+        let key = if key.chars().count() == 1 {
+            key.to_uppercase()
+        } else {
+            let mut chars = key.chars();
+            let first = chars.next().unwrap().to_uppercase().to_string();
+            first + chars.as_str()
+        };
 
         Some(Self {
             key,
@@ -133,6 +148,15 @@ pub fn modifiers_match(shortcut: &Shortcut, mods: eframe::egui::Modifiers) -> bo
         && shortcut.alt == mods.alt
 }
 
+/// Build tooltip text from a live keybind: "Name (Key)", or just "Name" when
+/// the action has no shortcut.
+pub fn shortcut_tooltip_text(label: &str, shortcut: Option<&Shortcut>) -> String {
+    match shortcut {
+        Some(sc) => format!("{} ({})", label, sc.display()),
+        None => label.to_string(),
+    }
+}
+
 /// All available actions that can have shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,6 +181,30 @@ pub enum Action {
     ShapeRectangle,
     ShapeEllipse,
     ShapeAxes,
+    // Shape tool (generic, uses last shape)
+    ToolShape,
+    // Import
+    ImportPdf,
+    ImportImage,
+    // Page/Folder navigation
+    OpenPage1,
+    OpenPage2,
+    OpenPage3,
+    OpenPage4,
+    OpenPage5,
+    OpenPage6,
+    OpenPage7,
+    OpenPage8,
+    OpenPage9,
+    OpenFolder1,
+    OpenFolder2,
+    OpenFolder3,
+    OpenFolder4,
+    OpenFolder5,
+    OpenFolder6,
+    OpenFolder7,
+    OpenFolder8,
+    OpenFolder9,
     // Other
     Calculator,
     Copy,
@@ -171,15 +219,20 @@ pub enum Action {
 
 impl Action {
     /// All actions, in a logical order for the settings UI.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 47] = [
+        // Tools
         Self::ToolPen,
         Self::ToolSelect,
         Self::ToolText,
         Self::ToolEraser,
         Self::ToolEyedropper,
         Self::ToolZoom,
+        Self::ToolLasso,
+        Self::ToolShape,
+        // Brush
         Self::BrushSmaller,
         Self::BrushBigger,
+        // Shape tools
         Self::ShapeLine,
         Self::ShapeDashedLine,
         Self::ShapeDottedLine,
@@ -188,6 +241,29 @@ impl Action {
         Self::ShapeRectangle,
         Self::ShapeEllipse,
         Self::ShapeAxes,
+        // Import
+        Self::ImportPdf,
+        Self::ImportImage,
+        // Page/Folder navigation
+        Self::OpenPage1,
+        Self::OpenPage2,
+        Self::OpenPage3,
+        Self::OpenPage4,
+        Self::OpenPage5,
+        Self::OpenPage6,
+        Self::OpenPage7,
+        Self::OpenPage8,
+        Self::OpenPage9,
+        Self::OpenFolder1,
+        Self::OpenFolder2,
+        Self::OpenFolder3,
+        Self::OpenFolder4,
+        Self::OpenFolder5,
+        Self::OpenFolder6,
+        Self::OpenFolder7,
+        Self::OpenFolder8,
+        Self::OpenFolder9,
+        // Other
         Self::Calculator,
         Self::Copy,
         Self::Paste,
@@ -209,6 +285,7 @@ impl Action {
             Self::ToolEyedropper => "Eyedropper tool (hold)",
             Self::ToolZoom => "Zoom tool (click+drag)",
             Self::ToolLasso => "Lasso tool",
+            Self::ToolShape => "Shape tool (last used)",
             Self::BrushSmaller => "Brush size down",
             Self::BrushBigger => "Brush size up",
             Self::ShapeLine => "Line shape",
@@ -219,6 +296,26 @@ impl Action {
             Self::ShapeRectangle => "Rectangle shape",
             Self::ShapeEllipse => "Ellipse/Circle shape",
             Self::ShapeAxes => "X/Y axes shape",
+            Self::ImportPdf => "Import PDF",
+            Self::ImportImage => "Import Image",
+            Self::OpenPage1 => "Open page 1 in current folder",
+            Self::OpenPage2 => "Open page 2 in current folder",
+            Self::OpenPage3 => "Open page 3 in current folder",
+            Self::OpenPage4 => "Open page 4 in current folder",
+            Self::OpenPage5 => "Open page 5 in current folder",
+            Self::OpenPage6 => "Open page 6 in current folder",
+            Self::OpenPage7 => "Open page 7 in current folder",
+            Self::OpenPage8 => "Open page 8 in current folder",
+            Self::OpenPage9 => "Open page 9 in current folder",
+            Self::OpenFolder1 => "Open folder 1 (first page)",
+            Self::OpenFolder2 => "Open folder 2 (first page)",
+            Self::OpenFolder3 => "Open folder 3 (first page)",
+            Self::OpenFolder4 => "Open folder 4 (first page)",
+            Self::OpenFolder5 => "Open folder 5 (first page)",
+            Self::OpenFolder6 => "Open folder 6 (first page)",
+            Self::OpenFolder7 => "Open folder 7 (first page)",
+            Self::OpenFolder8 => "Open folder 8 (first page)",
+            Self::OpenFolder9 => "Open folder 9 (first page)",
             Self::Calculator => "Calculator",
             Self::Copy => "Copy",
             Self::Paste => "Paste",
@@ -234,24 +331,50 @@ impl Action {
     /// Default shortcut for this action.
     pub fn default_shortcut(&self) -> Option<Shortcut> {
         match self {
-            Self::ToolPen => Some(Shortcut::new("P", false, false, false, true)), // Cmd+P
-            Self::ToolSelect => Some(Shortcut::new("V", false, false, false, false)), // V
-            Self::ToolText => Some(Shortcut::new("T", false, false, false, true)), // Cmd+T
-            Self::ToolEraser => Some(Shortcut::new("E", false, false, false, true)), // Cmd+E
+            // Tools (new defaults)
+            Self::ToolPen => Some(Shortcut::new("B", false, false, false, false)), // B
+            Self::ToolSelect => Some(Shortcut::new("L", false, false, false, false)), // L
+            Self::ToolText => Some(Shortcut::new("T", false, false, false, false)), // T
+            Self::ToolEraser => Some(Shortcut::new("E", false, false, false, false)), // E
             Self::ToolEyedropper => Some(Shortcut::new("I", false, false, false, false)), // I (hold)
-            Self::ToolZoom => Some(Shortcut::new("Z", false, false, false, false)), // Z (bare)
-            Self::ToolLasso => Some(Shortcut::new("L", false, false, false, true)), // Cmd+L
+            Self::ToolZoom => Some(Shortcut::new("Z", false, false, false, false)), // Z
+            Self::ToolLasso => None, // Removed: Lasso is part of Select tool
+            Self::ToolShape => Some(Shortcut::new("S", false, false, false, false)), // S
+            // Brush
             Self::BrushSmaller => Some(Shortcut::new("[", false, false, false, false)), // [
             Self::BrushBigger => Some(Shortcut::new("]", false, false, false, false)), // ]
-            Self::ShapeLine => Some(Shortcut::new("1", false, false, false, true)), // Cmd+1
-            Self::ShapeDashedLine => Some(Shortcut::new("2", false, false, false, true)),
-            Self::ShapeDottedLine => Some(Shortcut::new("3", false, false, false, true)),
-            Self::ShapeArrow => Some(Shortcut::new("4", false, false, false, true)),
-            Self::ShapeDoubleArrow => Some(Shortcut::new("5", false, false, false, true)),
-            Self::ShapeRectangle => Some(Shortcut::new("R", false, false, false, true)),
-            // Cmd+C is reserved for Copy, so the ellipse tool uses Cmd+O.
-            Self::ShapeEllipse => Some(Shortcut::new("O", false, false, false, true)),
-            Self::ShapeAxes => Some(Shortcut::new("X", false, false, false, true)),
+            // Shape tools
+            Self::ShapeLine => Some(Shortcut::new("L", false, true, false, false)), // Shift+L
+            Self::ShapeDashedLine => Some(Shortcut::new("D", false, true, false, false)), // Shift+D
+            Self::ShapeDottedLine => Some(Shortcut::new("E", false, true, false, false)), // Shift+E
+            Self::ShapeArrow => Some(Shortcut::new("T", false, true, false, false)), // Shift+T
+            Self::ShapeDoubleArrow => Some(Shortcut::new("G", false, true, false, false)), // Shift+G
+            Self::ShapeRectangle => Some(Shortcut::new("R", false, true, false, false)), // Shift+R
+            Self::ShapeEllipse => Some(Shortcut::new("O", false, true, false, false)), // Shift+O
+            Self::ShapeAxes => Some(Shortcut::new("X", false, true, false, false)), // Shift+X
+            // Import
+            Self::ImportPdf => Some(Shortcut::new("P", false, false, false, true)), // Cmd+P
+            Self::ImportImage => Some(Shortcut::new("I", false, false, false, true)), // Cmd+I
+            // Page/Folder navigation
+            Self::OpenPage1 => Some(Shortcut::new("1", false, false, false, true)), // Cmd+1
+            Self::OpenPage2 => Some(Shortcut::new("2", false, false, false, true)),
+            Self::OpenPage3 => Some(Shortcut::new("3", false, false, false, true)),
+            Self::OpenPage4 => Some(Shortcut::new("4", false, false, false, true)),
+            Self::OpenPage5 => Some(Shortcut::new("5", false, false, false, true)),
+            Self::OpenPage6 => Some(Shortcut::new("6", false, false, false, true)),
+            Self::OpenPage7 => Some(Shortcut::new("7", false, false, false, true)),
+            Self::OpenPage8 => Some(Shortcut::new("8", false, false, false, true)),
+            Self::OpenPage9 => Some(Shortcut::new("9", false, false, false, true)),
+            Self::OpenFolder1 => Some(Shortcut::new("1", false, true, false, true)), // Cmd+Shift+1
+            Self::OpenFolder2 => Some(Shortcut::new("2", false, true, false, true)),
+            Self::OpenFolder3 => Some(Shortcut::new("3", false, true, false, true)),
+            Self::OpenFolder4 => Some(Shortcut::new("4", false, true, false, true)),
+            Self::OpenFolder5 => Some(Shortcut::new("5", false, true, false, true)),
+            Self::OpenFolder6 => Some(Shortcut::new("6", false, true, false, true)),
+            Self::OpenFolder7 => Some(Shortcut::new("7", false, true, false, true)),
+            Self::OpenFolder8 => Some(Shortcut::new("8", false, true, false, true)),
+            Self::OpenFolder9 => Some(Shortcut::new("9", false, true, false, true)),
+            // Other
             Self::Calculator => Some(Shortcut::new("C", false, false, false, false)), // C (bare)
             Self::Copy => Some(Shortcut::new("C", false, false, false, true)),       // Cmd+C
             Self::Paste => Some(Shortcut::new("V", false, false, false, true)),      // Cmd+V
@@ -269,8 +392,57 @@ impl Action {
                 }
             } // Delete/Backspace key
             Self::Pan => Some(Shortcut::new("Space", false, false, false, false)),   // Space (hold)
-            Self::Zoom => Some(Shortcut::new("Z", false, false, false, false)),      // Z (hold)
+            // The momentary hold-to-zoom key is unset by default so it cannot
+            // conflict with Z selecting the Zoom tool. Users can set one here.
+            Self::Zoom => None,
         }
+    }
+
+    /// Actions whose shortcuts changed in the Group 1 keybind scheme.
+    ///
+    /// On the one-time migration these are reset to the new defaults so an old
+    /// saved file cannot keep an obsolete key (for example Cmd+P for Pen).
+    pub fn is_group1_keybind(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolPen
+                | Self::ToolEraser
+                | Self::ToolSelect
+                | Self::ToolText
+                | Self::ToolShape
+                | Self::ToolZoom
+                | Self::ToolLasso
+                | Self::Zoom
+                | Self::Calculator
+                | Self::ImportPdf
+                | Self::ImportImage
+                | Self::ShapeLine
+                | Self::ShapeDashedLine
+                | Self::ShapeDottedLine
+                | Self::ShapeArrow
+                | Self::ShapeDoubleArrow
+                | Self::ShapeRectangle
+                | Self::ShapeEllipse
+                | Self::ShapeAxes
+                | Self::OpenPage1
+                | Self::OpenPage2
+                | Self::OpenPage3
+                | Self::OpenPage4
+                | Self::OpenPage5
+                | Self::OpenPage6
+                | Self::OpenPage7
+                | Self::OpenPage8
+                | Self::OpenPage9
+                | Self::OpenFolder1
+                | Self::OpenFolder2
+                | Self::OpenFolder3
+                | Self::OpenFolder4
+                | Self::OpenFolder5
+                | Self::OpenFolder6
+                | Self::OpenFolder7
+                | Self::OpenFolder8
+                | Self::OpenFolder9
+        )
     }
 
     /// The tool this action activates (if any).
@@ -285,6 +457,7 @@ impl Action {
             Self::ToolEyedropper => Some(Tool::Eyedropper),
             Self::ToolZoom => Some(Tool::Zoom),
             Self::ToolLasso => None, // Removed: Lasso is now part of Select tool
+            Self::ToolShape => Some(Tool::Shape(ShapeKind::Line)), // defaults to Line
             Self::ShapeLine => Some(Tool::Shape(ShapeKind::Line)),
             Self::ShapeDashedLine => Some(Tool::Shape(ShapeKind::DashedLine)),
             Self::ShapeDottedLine => Some(Tool::Shape(ShapeKind::DottedLine)),
@@ -301,6 +474,10 @@ impl Action {
 /// All application settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
+    /// Keybind scheme version. 0 means a file saved before the Group 1 scheme.
+    #[serde(default)]
+    pub shortcut_scheme_version: u32,
+
     /// Keyboard shortcuts: action -> shortcut.
     #[serde(default = "default_shortcuts")]
     pub shortcuts: HashMap<Action, Shortcut>,
@@ -322,9 +499,9 @@ pub struct Settings {
     #[serde(default = "default_brush_pressure")]
     pub brush_pressure: f32,
 
-    /// Alias for brush_pressure (used in toolbar).
-    #[serde(skip)]
-    pub brush_sensitivity: f32,
+    /// Eraser diameter in screen points.
+    #[serde(default = "default_eraser_size")]
+    pub eraser_size: f32,
 
     /// Default text size for new text boxes (pt).
     #[serde(default = "default_text_size")]
@@ -375,6 +552,10 @@ fn default_brush_pressure() -> f32 {
     0.7
 }
 
+fn default_eraser_size() -> f32 {
+    20.0
+}
+
 fn default_primary_color() -> Color32 {
     // Light emerald green - visible on dark page
     Color32::from_rgb(90, 220, 170)
@@ -411,12 +592,13 @@ fn default_shortcuts() -> HashMap<Action, Shortcut> {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            shortcut_scheme_version: SHORTCUT_SCHEME_VERSION,
             shortcuts: default_shortcuts(),
             show_shortcut_hints: true,
             autosave_interval_secs: 2.0,
             brush_size: default_brush_size(),
             brush_pressure: default_brush_pressure(),
-            brush_sensitivity: default_brush_pressure(),
+            eraser_size: default_eraser_size(),
             text_size_for_new: default_text_size(),
             text_font_for_new: default_text_font(),
             text_colour_for_new: default_text_colour(),
@@ -435,6 +617,9 @@ impl Settings {
         let path = settings_path();
         if let Ok(data) = fs::read_to_string(&path) {
             if let Ok(settings) = serde_json::from_str::<Settings>(&data) {
+                let needs_migration =
+                    settings.shortcut_scheme_version < SHORTCUT_SCHEME_VERSION;
+
                 // Merge with defaults to pick up any new actions.
                 let mut defaults = Settings::default();
                 for (action, shortcut) in settings.shortcuts {
@@ -444,7 +629,7 @@ impl Settings {
                 defaults.autosave_interval_secs = settings.autosave_interval_secs;
                 defaults.brush_size = settings.brush_size.clamp(1.0, 200.0);
                 defaults.brush_pressure = settings.brush_pressure.clamp(0.0, 1.0);
-                defaults.brush_sensitivity = settings.brush_pressure.clamp(0.0, 1.0);
+                defaults.eraser_size = settings.eraser_size.clamp(1.0, 200.0);
                 defaults.text_size_for_new = settings.text_size_for_new.clamp(8.0, 144.0);
                 defaults.text_font_for_new = settings.text_font_for_new;
                 defaults.text_colour_for_new = settings.text_colour_for_new;
@@ -453,6 +638,28 @@ impl Settings {
                 defaults.selected_color_index = settings.selected_color_index.min(1);
                 defaults.recent_colors = settings.recent_colors;
                 defaults.custom_swatches = settings.custom_swatches;
+                defaults.shortcut_scheme_version = SHORTCUT_SCHEME_VERSION;
+
+                if needs_migration {
+                    // Old files stored the whole old default map, so merging
+                    // brought back obsolete keys. Reset every action in the
+                    // new scheme to its new default exactly once.
+                    for action in Action::ALL {
+                        if !action.is_group1_keybind() {
+                            continue;
+                        }
+                        match action.default_shortcut() {
+                            Some(sc) => {
+                                defaults.shortcuts.insert(action, sc);
+                            }
+                            None => {
+                                defaults.shortcuts.remove(&action);
+                            }
+                        }
+                    }
+                    // Persist immediately so the migration happens only once.
+                    let _ = defaults.save();
+                }
                 return defaults;
             }
         }
@@ -506,6 +713,22 @@ impl Settings {
         if let Some(def) = action.default_shortcut() {
             self.shortcuts.insert(action, def);
         }
+    }
+
+    /// Get the effective shortcut for an action (custom or default).
+    pub fn effective_shortcut(&self, action: Action) -> Option<Shortcut> {
+        self.get_shortcut(action).or_else(|| action.default_shortcut())
+    }
+
+    /// Find another action using this shortcut (for conflict warnings).
+    pub fn conflict_for(&self, action: Action, shortcut: &Shortcut) -> Option<Action> {
+        Action::ALL.iter().copied().find(|&other| {
+            other != action
+                && self
+                    .effective_shortcut(other)
+                    .map(|other_sc| &other_sc == shortcut)
+                    .unwrap_or(false)
+        })
     }
 
     /// Reset all shortcuts to defaults.

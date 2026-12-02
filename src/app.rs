@@ -36,6 +36,74 @@ use crate::storage::{
 use crate::text::{PADDING, TextBox};
 use crate::theme;
 
+/// Compress an error into one short line for the toast.
+fn short_message(message: &str) -> String {
+    let line = message.lines().next().unwrap_or(message).trim();
+    let mut text: String = line.chars().take(120).collect();
+    if line.chars().count() > 120 {
+        text.push('…');
+    }
+    text
+}
+
+/// Relative path used in saved pages for an image asset.
+///
+/// Both clipboard paste and file import use this shape: `folder/assets/name`.
+pub fn image_asset_relative_path(folder_id: &str, filename: &str) -> String {
+    format!("{}/assets/{}", folder_id, filename)
+}
+
+/// Copy an image into `<notes_root>/<folder_id>/assets/` and build its item.
+///
+/// This is the single file-import path (paste uses the same asset layout), so
+/// the saved page can find the image again after reloading.
+pub fn import_image_asset(
+    notes_root: &std::path::Path,
+    folder_id: &str,
+    src_path: &std::path::Path,
+    pos: Pos2,
+) -> Result<crate::image_item::Image, String> {
+    use image::GenericImageView;
+
+    let img = image::open(src_path).map_err(|e| format!("Failed to load image: {}", e))?;
+    let (orig_w, orig_h) = img.dimensions();
+
+    let assets_dir = notes_root.join(folder_id).join("assets");
+    std::fs::create_dir_all(&assets_dir)
+        .map_err(|e| format!("Failed to create assets dir: {}", e))?;
+
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png");
+    let filename = format!("{}.{}", uuid::Uuid::new_v4(), ext);
+    let dest_path = assets_dir.join(&filename);
+
+    std::fs::copy(src_path, &dest_path).map_err(|e| format!("Failed to copy image: {}", e))?;
+
+    let rel_path = image_asset_relative_path(folder_id, &filename);
+    Ok(crate::image_item::Image::new(
+        rel_path,
+        pos,
+        orig_w as f32,
+        orig_h as f32,
+    ))
+}
+
+/// Run an image picker and import only when something was picked.
+///
+/// Cancelling is `Ok(())` and must never touch the page or show an error.
+pub fn pick_and_import_image<P, I>(pick: P, import: I) -> Result<(), String>
+where
+    P: FnOnce() -> Option<std::path::PathBuf>,
+    I: FnOnce(&std::path::Path) -> Result<(), String>,
+{
+    match pick() {
+        Some(path) => import(&path),
+        None => Ok(()),
+    }
+}
+
 /// Check if a point is inside a polygon using ray casting.
 pub fn point_in_polygon(point: Pos2, polygon: &[Pos2]) -> bool {
     if polygon.len() < 3 {
@@ -82,8 +150,7 @@ const HISTORY_LIMIT: usize = 200;
 /// How far from a stroke a click still counts as hitting it, in screen points.
 const PICK_SLOP: f32 = 5.0;
 
-/// The eraser's radius, in screen points.
-const ERASE_RADIUS: f32 = 10.0;
+// The eraser's radius, in screen points, is settings.eraser_size * 0.5.
 
 /// A selection smaller than this (in screen points, in both directions) has
 /// its handles piled on top of each other, so the whole box just moves.
@@ -252,6 +319,8 @@ pub struct EmeraldNote {
     shape_start: Option<Pos2>,
     /// The shape being dragged out right now, drawn as a live preview.
     shape_preview: Option<Shape>,
+    /// The last shape the user picked, so the Shape key reuses it.
+    last_shape: ShapeKind,
     /// Where a zoom drag started, in screen coordinates.
     zoom_start: Option<Pos2>,
     /// Lasso tool state.
@@ -332,6 +401,9 @@ pub struct EmeraldNote {
     color_picker_target: ColorPickerTarget,
     /// Snapshot of the page/line colour when picker opened (for Cancel/Escape).
     color_picker_snapshot: Option<egui::Color32>,
+    /// True on a frame where the shortcut editor handled the keyboard. It
+    /// stops the same key press from also running an app shortcut.
+    shortcut_capture_frame: bool,
 }
 
 /// Context menu state for right-clicking anywhere on the canvas.
@@ -464,6 +536,7 @@ impl EmeraldNote {
             editor_rect: None,
             shape_start: None,
             shape_preview: None,
+            last_shape: ShapeKind::Line,
             zoom_start: None,
             lasso_points: Vec::new(),
             lasso_using_pen: false,
@@ -504,6 +577,7 @@ impl EmeraldNote {
             color_picker_hex_focus: false,
             color_picker_target: ColorPickerTarget::Primary,
             color_picker_snapshot: None,
+            shortcut_capture_frame: false,
         }
     }
 
@@ -636,75 +710,57 @@ impl EmeraldNote {
 
                             // Pen
                             if self.tool_button(ui, "Pen", icons::pen, icon_size, tool_button_size,
-                                self.tool == Tool::Pen, "Pen (Cmd+P)") {
+                                self.tool == Tool::Pen, self.tooltip_for_action(Action::ToolPen)) {
                                 self.choose_tool(Tool::Pen);
                             }
                             // Eraser
                             if self.tool_button(ui, "Eraser", icons::eraser, icon_size, tool_button_size,
-                                self.tool == Tool::Eraser, "Eraser (Cmd+E)") {
+                                self.tool == Tool::Eraser, self.tooltip_for_action(Action::ToolEraser)) {
                                 self.choose_tool(Tool::Eraser);
                             }
                             // Select (Hand)
                             if self.tool_button(ui, "Select", icons::hand, icon_size, tool_button_size,
-                                self.tool == Tool::Select, "Select (V)") {
+                                self.tool == Tool::Select, self.tooltip_for_action(Action::ToolSelect)) {
                                 self.choose_tool(Tool::Select);
                             }
                             // Text
                             if self.tool_button(ui, "Text", icons::text, icon_size, tool_button_size,
-                                self.tool == Tool::Text, "Text (Cmd+T)") {
+                                self.tool == Tool::Text, self.tooltip_for_action(Action::ToolText)) {
                                 self.choose_tool(Tool::Text);
                             }
                             // Zoom
                             if self.tool_button(ui, "Zoom", icons::zoom, icon_size, tool_button_size,
-                                self.tool == Tool::Zoom, "Zoom (Z)") {
+                                self.tool == Tool::Zoom, self.tooltip_for_action(Action::ToolZoom)) {
                                 self.choose_tool(Tool::Zoom);
                             }
-                            // Shapes
+                            // Shapes (S)
                             if self.tool_button(ui, "Shapes", icons::shapes, icon_size, tool_button_size,
-                                matches!(self.tool, Tool::Shape(_)), "Shapes") {
-                                self.choose_tool(Tool::Shape(ShapeKind::Rectangle));
+                                matches!(self.tool, Tool::Shape(_)), self.tooltip_for_action(Action::ToolShape)) {
+                                self.choose_tool(Tool::Shape(self.last_shape));
                             }
                             // Calculator
                             if self.tool_button(ui, "Calculator", icons::calculator, icon_size, tool_button_size,
-                                self.calculator.visible, "Calculator (C)") {
+                                self.calculator.visible, self.tooltip_for_action(Action::Calculator)) {
                                 self.calculator.toggle();
                             }
                             // Undo
                             if self.tool_button(ui, "Undo", icons::undo, icon_size, tool_button_size,
-                                false, "Undo (Cmd+Z)") {
+                                false, self.tooltip_for_action(Action::Undo)) {
                                 self.undo();
                             }
                             // Redo
                             if self.tool_button(ui, "Redo", icons::redo, icon_size, tool_button_size,
-                                false, "Redo (Cmd+Shift+Z)") {
+                                false, self.tooltip_for_action(Action::Redo)) {
                                 self.redo();
                             }
                             // Import PDF
                             if self.tool_button(ui, "Import PDF", icons::import_pdf, icon_size, tool_button_size,
-                                false, "Import PDF") {
-                                if let Some(folder_id) = &self.current_folder_id {
-                                    let center = self.camera.center;
-                                    match open_pdf_items(folder_id, center) {
-                                        Ok(items) => {
-                                            self.history.record(self.doc.clone());
-                                            for item in items {
-                                                self.doc.items.push(Arc::new(item));
-                                            }
-                                            self.sidebar.dirty = true;
-                                        }
-                                        Err(e) => {
-                                            self.toast = Some(format!("Failed to open PDF: {}", e));
-                                            self.toast_timer = Some(std::time::Instant::now());
-                                        }
-                                    }
-                                } else {
-                                    self.toast = Some("No folder selected".to_string());
-                                    self.toast_timer = Some(std::time::Instant::now());
-                                }
+                                false, self.tooltip_for_action(Action::ImportPdf)) {
+                                self.import_pdf();
                             }
                             // Import Image (new)
                             if self.tool_button(ui, "Import Image", icons::import_image, icon_size, tool_button_size,
-                                false, "Import Image") {
+                                false, self.tooltip_for_action(Action::ImportImage)) {
                                 self.open_image_picker();
                             }
 
@@ -735,7 +791,7 @@ impl EmeraldNote {
         icon_size: f32,
         button_size: f32,
         active: bool,
-        tooltip: &str,
+        tooltip: String,
     ) -> bool {
         let (rect, response) = ui.allocate_exact_size(
             egui::Vec2::splat(button_size),
@@ -821,10 +877,12 @@ impl EmeraldNote {
             let swap_response = ui.interact(swap_rect, ui.id().with("swap_colors"), egui::Sense::click());
             if pri_response.clicked() {
                 self.settings.selected_color_index = 0;
+                self.color_picker_target = ColorPickerTarget::Primary;
                 self.open_color_picker_for_selected();
             }
             if sec_response.clicked() {
                 self.settings.selected_color_index = 1;
+                self.color_picker_target = ColorPickerTarget::Secondary;
                 self.open_color_picker_for_selected();
             }
             if swap_response.clicked() {
@@ -840,7 +898,8 @@ impl EmeraldNote {
             Tool::Text => self.text_settings_ui(ui),
             Tool::Shape(_) => self.shape_settings_ui(ui),
             Tool::Zoom => self.zoom_settings_ui(ui),
-            Tool::Eraser | Tool::Select | Tool::Eyedropper => {
+            Tool::Eraser => self.eraser_settings_ui(ui),
+            Tool::Select | Tool::Eyedropper => {
                 // No settings for these tools
             }
         }
@@ -863,17 +922,35 @@ impl EmeraldNote {
         }
 
         ui.add_space(8.0);
-        // Sensitivity
+        // Sensitivity (0 = pressure has no effect, 1 = full effect)
         ui.label("Sensitivity");
-        let mut sens = self.settings.brush_sensitivity;
-        ui.add(egui::DragValue::new(&mut sens)
-            .speed(0.01)
-            .range(0.1..=1.0)
-            .suffix("x"))
-            .on_hover_text("Pressure sensitivity")
+        let mut sens = self.settings.brush_pressure;
+        let changed = ui
+            .add(egui::DragValue::new(&mut sens)
+                .speed(0.01)
+                .range(0.0..=1.0)
+                .suffix("x"))
+            .on_hover_text("Pressure sensitivity (0 = no effect, 1 = full)")
             .changed();
-        if sens != self.settings.brush_sensitivity {
-            self.settings.brush_sensitivity = sens;
+        if changed {
+            self.settings.brush_pressure = sens;
+            let _ = self.settings.save();
+        }
+    }
+
+    /// Eraser settings: Size
+    fn eraser_settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("Size");
+        let mut size = self.settings.eraser_size;
+        let changed = ui
+            .add(egui::DragValue::new(&mut size)
+                .speed(0.2)
+                .range(1.0..=200.0)
+                .suffix("pt"))
+            .on_hover_text("Eraser size (shortcut: [ / ])")
+            .changed();
+        if changed {
+            self.settings.eraser_size = size;
             let _ = self.settings.save();
         }
     }
@@ -972,7 +1049,12 @@ impl EmeraldNote {
                             ShapeKind::Axes => icons::axes(ui.painter(), icon_r),
                         }
                         ui.add_space(6.0);
-                        if ui.selectable_label(current_kind == kind, kind.label()).clicked() {
+                        let tip = self.tooltip_for_action(Self::action_for_shape(kind));
+                        if ui
+                            .selectable_label(current_kind == kind, kind.label())
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
                             new_kind = kind;
                         }
                     });
@@ -1008,34 +1090,66 @@ impl EmeraldNote {
             self.camera.zoom_center(1.25);
         }
         ui.add_space(4.0);
-        ui.label("(Cmd+0 reset)").on_hover_text("Reset zoom to 100% (Cmd+0)");
+        let reset_tip = self.tooltip_for_action(Action::ResetZoom);
+        ui.label("Reset zoom").on_hover_text(reset_tip);
+    }
+
+    /// Import PDF pages; cancelling the picker is a silent no-op.
+    fn import_pdf(&mut self) {
+        let Some(folder_id) = self.current_folder_id.clone() else {
+            self.toast = Some("No folder selected".to_string());
+            self.toast_timer = Some(std::time::Instant::now());
+            return;
+        };
+        let center = self.camera.center;
+        match open_pdf_items(&folder_id, center) {
+            Ok(Some(items)) => {
+                self.history.record(self.doc.clone());
+                for item in items {
+                    self.doc.items.push(Arc::new(item));
+                }
+                self.sidebar.dirty = true;
+            }
+            Ok(None) => {
+                // User cancelled the file picker: nothing to do.
+            }
+            Err(e) => {
+                self.toast = Some(short_message(&format!("Could not import PDF: {}", e)));
+                self.toast_timer = Some(std::time::Instant::now());
+            }
+        }
     }
 
     /// Open image file picker and insert at center of view
     fn open_image_picker(&mut self) {
-        // Use native file dialog to pick an image
-        let file_dialog = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff"])
-            .set_title("Import Image");
-        if let Some(path) = file_dialog.pick_file() {
-            // Copy to assets folder and create Image item
-            if let Some(folder_id) = &self.current_folder_id {
-                let center = self.camera.center;
-                match self.import_image_file(folder_id, &path, center) {
-                    Ok(image) => {
-                        self.history.record(self.doc.clone());
-                        self.doc.items.push(Arc::new(crate::document::Item::Image(image)));
-                        self.sidebar.dirty = true;
-                    }
-                    Err(e) => {
-                        self.toast = Some(format!("Failed to import image: {}", e));
-                        self.toast_timer = Some(std::time::Instant::now());
-                    }
-                }
-            } else {
-                self.toast = Some("No folder selected".to_string());
-                self.toast_timer = Some(std::time::Instant::now());
-            }
+        let center = self.camera.center;
+        let result = pick_and_import_image(
+            || {
+                rfd::FileDialog::new()
+                    .add_filter(
+                        "Images",
+                        &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff"],
+                    )
+                    .set_title("Import Image")
+                    .pick_file()
+            },
+            |path| {
+                let Some(folder_id) = self.current_folder_id.clone() else {
+                    return Err("No folder selected".to_string());
+                };
+                let image = self.import_image_file(&folder_id, path, center)?;
+                self.history.record(self.doc.clone());
+                self.doc
+                    .items
+                    .push(Arc::new(crate::document::Item::Image(image)));
+                self.sidebar.dirty = true;
+                Ok(())
+            },
+        );
+
+        if let Err(e) = result {
+            self.toast = Some(short_message(&format!("Could not import image: {}", e)));
+            self.toast_timer = Some(std::time::Instant::now());
         }
     }
 
@@ -1046,29 +1160,59 @@ impl EmeraldNote {
         src_path: &std::path::Path,
         pos: Pos2,
     ) -> Result<crate::image_item::Image, String> {
-        use image::GenericImageView;
-        use std::fs;
-        use uuid::Uuid;
+        import_image_asset(&crate::storage::notes_root(), folder_id, src_path, pos)
+    }
 
-        // Load image to get dimensions
-        let img = image::open(src_path).map_err(|e| format!("Failed to load image: {}", e))?;
-        let (orig_w, orig_h) = img.dimensions();
+    /// Open the Nth page in the current folder (1-indexed).
+    ///
+    /// The order matches the Folders panel. If the page does not exist this
+    /// does nothing at all, as requested.
+    fn open_page_by_index(&mut self, index: usize) {
+        let Some(folder_id) = self.current_folder_id.clone() else {
+            return;
+        };
+        let page_id = self
+            .sidebar
+            .folders
+            .iter()
+            .find(|f| f.meta.id == folder_id)
+            .and_then(|f| f.pages.get(index - 1))
+            .map(|p| p.id.clone());
+        if let Some(page_id) = page_id {
+            self.handle_sidebar_action(SidebarAction::LoadPage { folder_id, page_id });
+        }
+    }
 
-        // Create assets directory
-        let assets_dir = crate::storage::notes_root().join(folder_id).join("assets");
-        fs::create_dir_all(&assets_dir).map_err(|e| format!("Failed to create assets dir: {}", e))?;
-
-        // Generate unique filename
-        let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("png");
-        let filename = format!("{}.{}", Uuid::new_v4(), ext);
-        let dest_path = assets_dir.join(&filename);
-
-        // Copy file
-        fs::copy(src_path, &dest_path).map_err(|e| format!("Failed to copy image: {}", e))?;
-
-        // Create Image item with relative path
-        let rel_path = format!("assets/{}", filename);
-        Ok(crate::image_item::Image::new(rel_path, pos, orig_w as f32, orig_h as f32))
+    /// Open the Nth folder (1-indexed) and load its first page.
+    ///
+    /// If the folder has no pages, select and expand it in the Folders panel
+    /// instead. If the folder does not exist, do nothing at all.
+    fn open_folder_by_index(&mut self, index: usize) {
+        let Some(folder) = self.sidebar.folders.get(index - 1) else {
+            return;
+        };
+        let folder_id = folder.meta.id.clone();
+        let first_page_id = folder.pages.first().map(|p| p.id.clone());
+        match first_page_id {
+            Some(page_id) => {
+                self.handle_sidebar_action(SidebarAction::LoadPage { folder_id, page_id });
+            }
+            None => {
+                // There is no page to load, so select the folder itself.
+                // An empty page id marks "folder selected, no page selected";
+                // no page can match it, so only the folder row highlights.
+                self.sidebar.selected_page = Some((folder_id.clone(), String::new()));
+                self.sidebar.expanded_folders.insert(folder_id.clone());
+                if let Some(folder) = self
+                    .sidebar
+                    .folders
+                    .iter_mut()
+                    .find(|f| f.meta.id == folder_id)
+                {
+                    folder.expanded = true;
+                }
+            }
+        }
     }
 
     /// The small floating brush panel: size and pressure sensitivity.
@@ -1157,26 +1301,11 @@ impl EmeraldNote {
                 // Close button sets open = false
                 ui.set_min_width(300.0);
 
-                // Get the current color based on target
-                let current_color = match self.color_picker_target {
-                    ColorPickerTarget::Primary => self.settings.primary_color,
-                    ColorPickerTarget::Secondary => self.settings.secondary_color,
-                    ColorPickerTarget::PageColour => self.paper.background,
-                    ColorPickerTarget::LineColour => self.paper.line_color,
-                    ColorPickerTarget::Text => {
-                        if self.editing.is_some() {
-                            self.editing.as_ref().unwrap().color
-                        } else if let Some(item) = self.doc.items.iter().find(|item| self.selected.contains(&item.id())) {
-                            if let Item::Text(text) = &**item {
-                                text.color
-                            } else {
-                                self.settings.primary_color
-                            }
-                        } else {
-                            self.settings.primary_color
-                        }
-                    }
-                };
+                // The "Current" swatch is frozen when the picker opens, so it
+                // only ever shows the colour you started from.
+                let current_color = self
+                    .color_picker_snapshot
+                    .unwrap_or_else(|| self.picker_target_color());
 
                 // Current vs new color preview
                 let new_color = Self::hsv_to_rgb(
@@ -1852,10 +1981,21 @@ impl EmeraldNote {
     }
 
     /// Make the brush one step larger or smaller with [ and ].
+    /// When the Eraser is selected, the same keys resize the eraser instead.
     fn nudge_brush_size(&mut self, direction: f32) {
-        let size = self.settings.brush_size.clamp(1.0, 200.0);
+        let (value, target_is_eraser) = if self.tool == Tool::Eraser {
+            (self.settings.eraser_size, true)
+        } else {
+            (self.settings.brush_size, false)
+        };
+        let size = value.clamp(1.0, 200.0);
         let step = (size * 0.15).max(1.0);
-        self.settings.brush_size = (size + direction * step).clamp(1.0, 200.0);
+        let new_size = (size + direction * step).clamp(1.0, 200.0);
+        if target_is_eraser {
+            self.settings.eraser_size = new_size;
+        } else {
+            self.settings.brush_size = new_size;
+        }
         self.settings_dirty = true;
     }
 
@@ -1874,6 +2014,9 @@ impl EmeraldNote {
         }
         // Leaving the tool also ends any typing session.
         self.finish_text_edit();
+        if let Tool::Shape(kind) = tool {
+            self.last_shape = kind;
+        }
         self.tool = tool;
         // A selection only makes sense for the Select tool.
         self.selected.clear();
@@ -1882,14 +2025,38 @@ impl EmeraldNote {
         self.shape_preview = None;
     }
 
+    /// Get tooltip text for an action, using the live keybind.
+    fn tooltip_for_action(&self, action: Action) -> String {
+        crate::settings::shortcut_tooltip_text(
+            action.label(),
+            self.settings.effective_shortcut(action).as_ref(),
+        )
+    }
+
+    /// The action that picks a given shape, for live tooltips.
+    fn action_for_shape(kind: ShapeKind) -> Action {
+        match kind {
+            ShapeKind::Line => Action::ShapeLine,
+            ShapeKind::DashedLine => Action::ShapeDashedLine,
+            ShapeKind::DottedLine => Action::ShapeDottedLine,
+            ShapeKind::Arrow => Action::ShapeArrow,
+            ShapeKind::DoubleArrow => Action::ShapeDoubleArrow,
+            ShapeKind::Rectangle => Action::ShapeRectangle,
+            ShapeKind::Ellipse => Action::ShapeEllipse,
+            ShapeKind::Axes => Action::ShapeAxes,
+        }
+    }
+
     fn open_color_picker_for_selected(&mut self) {
-        let color = self.settings.current_color();
+        let color = self.picker_target_color();
         let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
         self.color_picker_hue = h * 360.0;
         self.color_picker_saturation = s;
         self.color_picker_brightness = v;
         self.color_picker_hex = Self::color_to_hex(color);
         self.color_picker_open = true;
+        // Freeze the starting colour for the "Current" swatch and for Cancel.
+        self.color_picker_snapshot = Some(color);
         let rgb = Self::hsv_to_rgb(
             self.color_picker_hue / 360.0,
             self.color_picker_saturation,
@@ -1900,6 +2067,34 @@ impl EmeraldNote {
             (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
             if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
         );
+    }
+
+    /// The colour the picker is currently editing, read from its target.
+    fn picker_target_color(&self) -> egui::Color32 {
+        match self.color_picker_target {
+            ColorPickerTarget::PageColour => self.paper.background,
+            ColorPickerTarget::LineColour => self.paper.line_color,
+            ColorPickerTarget::Text => {
+                if let Some(edit) = &self.editing {
+                    edit.color
+                } else if let Some(item) = self
+                    .doc
+                    .items
+                    .iter()
+                    .find(|item| self.selected.contains(&item.id()))
+                {
+                    if let Item::Text(text) = &**item {
+                        text.color
+                    } else {
+                        self.settings.primary_color
+                    }
+                } else {
+                    self.settings.primary_color
+                }
+            }
+            ColorPickerTarget::Secondary => self.settings.secondary_color,
+            ColorPickerTarget::Primary => self.settings.primary_color,
+        }
     }
 
     /// Open the colour picker for a specific target (page colour or line colour from sidebar).
@@ -1931,13 +2126,26 @@ impl EmeraldNote {
     }
 
     fn swap_colors(&mut self) {
-        // Only swap for Primary/Secondary targets
-        if matches!(self.color_picker_target, ColorPickerTarget::Primary | ColorPickerTarget::Secondary) {
-            std::mem::swap(&mut self.settings.primary_color, &mut self.settings.secondary_color);
-            self.settings_dirty = true;
-            // Update picker state to match the swapped color
+        // The X key and the swap button always swap the two drawing colours,
+        // whatever the colour picker last edited.
+        std::mem::swap(
+            &mut self.settings.primary_color,
+            &mut self.settings.secondary_color,
+        );
+        self.settings_dirty = true;
+
+        // If the picker is editing one of those two colours, move its marker
+        // to the newly selected colour. A text/page/line target stays put.
+        if matches!(
+            self.color_picker_target,
+            ColorPickerTarget::Primary | ColorPickerTarget::Secondary
+        ) {
             let color = self.settings.current_color();
-            let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
+            let (h, s, v) = Self::rgb_to_hsv(
+                color.r() as f32 / 255.0,
+                color.g() as f32 / 255.0,
+                color.b() as f32 / 255.0,
+            );
             self.color_picker_hue = h * 360.0;
             self.color_picker_saturation = s;
             self.color_picker_brightness = v;
@@ -2139,6 +2347,13 @@ impl EmeraldNote {
         viewport: egui::Rect,
         pen: &pen::PenState,
     ) {
+        // The shortcut editor owns the keyboard while it is capturing. The
+        // flag covers the frame where the capture also made the editor close.
+        if self.shortcut_capture_frame {
+            self.shortcut_capture_frame = false;
+            return;
+        }
+
         // While a text box is open, the text editor owns the keyboard and the
         // pointer. `ui()` closes it on Escape or a click outside.
         if self.editing.is_some() {
@@ -2173,11 +2388,30 @@ impl EmeraldNote {
             self.camera.reset_zoom();
         }
         if shortcut_pressed(&input, &self.settings, Action::Calculator) {
-            // Open calculator at current pointer position.
-            if let Some(pos) = response.interact_pointer_pos() {
-                self.calculator.open_at(pos);
+            if self.calculator.visible {
+                self.calculator.visible = false;
             } else {
-                self.calculator.toggle();
+                // Open at the pointer (or viewport centre) and start fresh.
+                let pos = crate::pen::last_hover_pos()
+                    .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()))
+                    .unwrap_or(viewport.center());
+                self.calculator.open_at(pos);
+                self.calculator.clear_on_open = true;
+                self.calculator.request_focus = true;
+
+                // Swallow the key and its text event so the shortcut letter is
+                // not typed into the field on the next frame.
+                if let Some(sc) = self.settings.effective_shortcut(Action::Calculator) {
+                    if let Some(key) = Key::from_name(&sc.key) {
+                        ui.ctx().input_mut(|i| i.consume_key(i.modifiers, key));
+                    }
+                    let letter = sc.key.to_lowercase();
+                    ui.ctx().input_mut(|i| {
+                        i.events.retain(|e| {
+                            !matches!(e, egui::Event::Text(t) if t.to_lowercase() == letter)
+                        });
+                    });
+                }
             }
         }
 
@@ -2190,36 +2424,6 @@ impl EmeraldNote {
             } else {
                 crate::pen::debug_disable();
                 println!("Pen debug OFF");
-            }
-        }
-
-        // Bare 'C' key opens calculator at cursor (quick access).
-        // Only when not typing, no modifiers (Cmd+C is copy), and no text field has focus.
-        if input.key_pressed(Key::C) && !input.modifiers.command && !input.modifiers.ctrl {
-            // Check if any text field has real focus using egui's focus state
-            let has_text_focus = ui.ctx().memory(|mem| {
-                mem.focused().is_some()
-            });
-            if self.editing.is_none() && !has_text_focus {
-                // Determine position: pen hover > pointer hover > viewport center
-                let pos = if let Some(pen_pos) = crate::pen::last_hover_pos() {
-                    pen_pos
-                } else if let Some(ptr_pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
-                    ptr_pos
-                } else {
-                    viewport.center()
-                };
-                self.calculator.open_at(pos);
-                self.calculator.clear_on_open = true; // Clear text on next open
-                self.calculator.request_focus = true; // Request focus on first frame
-                // Consume BOTH the Key event AND the Text event for 'c'/'C'
-                ui.ctx().input_mut(|i| {
-                    i.consume_key(egui::Modifiers::NONE, Key::C);
-                    // Also consume the Text event that would insert 'c' or 'C'
-                    i.events.retain(|e| {
-                        !matches!(e, egui::Event::Text(t) if t == "c" || t == "C")
-                    });
-                });
             }
         }
 
@@ -2357,9 +2561,19 @@ impl EmeraldNote {
 
         // Tool shortcuts (only when not dragging, not typing).
         if !response.dragged() && self.editing.is_none() {
+            // Shape tool (S) reopens the last shape used; Line the first time.
+            if shortcut_pressed(&input, &self.settings, Action::ToolShape) {
+                let tool = Tool::Shape(self.last_shape);
+                if self.tool != tool {
+                    self.choose_tool(tool);
+                }
+            }
+
+            // Tool shortcuts
             for action in Action::ALL {
                 // The eyedropper is a hold-only tool, handled just below.
-                if action == Action::ToolEyedropper {
+                // The Shape key is handled above so it can reuse the last shape.
+                if action == Action::ToolEyedropper || action == Action::ToolShape {
                     continue;
                 }
                 if let Some(tool) = action.tool() {
@@ -2367,6 +2581,51 @@ impl EmeraldNote {
                         self.choose_tool(tool);
                         break; // Only one tool per frame.
                     }
+                }
+            }
+
+            // Import PDF (Cmd+P)
+            if shortcut_pressed(&input, &self.settings, Action::ImportPdf) {
+                self.import_pdf();
+            }
+            // Import Image (Cmd+I)
+            if shortcut_pressed(&input, &self.settings, Action::ImportImage) {
+                self.open_image_picker();
+            }
+            // Open Page 1-9 (Cmd+1..9)
+            for i in 1..=9 {
+                let action = match i {
+                    1 => Action::OpenPage1,
+                    2 => Action::OpenPage2,
+                    3 => Action::OpenPage3,
+                    4 => Action::OpenPage4,
+                    5 => Action::OpenPage5,
+                    6 => Action::OpenPage6,
+                    7 => Action::OpenPage7,
+                    8 => Action::OpenPage8,
+                    9 => Action::OpenPage9,
+                    _ => unreachable!(),
+                };
+                if shortcut_pressed(&input, &self.settings, action) {
+                    self.open_page_by_index(i);
+                }
+            }
+            // Open Folder 1-9 (Cmd+Shift+1..9)
+            for i in 1..=9 {
+                let action = match i {
+                    1 => Action::OpenFolder1,
+                    2 => Action::OpenFolder2,
+                    3 => Action::OpenFolder3,
+                    4 => Action::OpenFolder4,
+                    5 => Action::OpenFolder5,
+                    6 => Action::OpenFolder6,
+                    7 => Action::OpenFolder7,
+                    8 => Action::OpenFolder8,
+                    9 => Action::OpenFolder9,
+                    _ => unreachable!(),
+                };
+                if shortcut_pressed(&input, &self.settings, action) {
+                    self.open_folder_by_index(i);
                 }
             }
         }
@@ -3731,7 +3990,7 @@ impl EmeraldNote {
         let from = self.erase_last.unwrap_or(world);
         self.erase_last = Some(world);
 
-        let radius = ERASE_RADIUS / self.camera.zoom;
+        let radius = (self.settings.eraser_size * 0.5) / self.camera.zoom;
 
         // Walk along the path so a fast sweep cannot jump over a thin line.
         let steps = ((from.distance(world) / (radius * 0.5)).ceil() as usize).max(1);
@@ -4592,7 +4851,7 @@ impl EmeraldNote {
         }
 
         // Create image item.
-        let relative_path = format!("{}/assets/{}", folder_id, filename);
+        let relative_path = image_asset_relative_path(folder_id, &filename);
         let image_item = Image::new(
             relative_path,
             world,
@@ -4642,7 +4901,7 @@ impl EmeraldNote {
         }
 
         // Create image item.
-        let relative_path = format!("{}/assets/{}", folder_id, filename);
+        let relative_path = image_asset_relative_path(folder_id, &filename);
         let image_item = Image::new(relative_path, world, width as f32, height as f32);
 
         self.history.record(self.doc.clone());
@@ -4713,7 +4972,7 @@ impl EmeraldNote {
         // Load dimensions.
         let (w, h) = crate::image_item::load_image_dimensions(path).unwrap_or((800, 600));
 
-        let relative_path = format!("{}/assets/{}", folder_id, filename);
+        let relative_path = image_asset_relative_path(folder_id, &filename);
         let image_item = Image::new(relative_path, center, w as f32, h as f32);
 
         self.history.record(self.doc.clone());
@@ -4906,6 +5165,9 @@ impl eframe::App for EmeraldNote {
 
         // Handle shortcut editing: if a shortcut is being edited, listen for key press.
         if let Some(action) = self.sidebar.editing_shortcut {
+            // The keyboard belongs to the shortcut editor while it is open.
+            // Do not let the same key press also reach the canvas.
+            self.shortcut_capture_frame = true;
             let input = ui.input(|i| i.clone());
             if input.key_pressed(Key::Escape) {
                 self.sidebar.editing_shortcut = None;
@@ -4928,7 +5190,6 @@ impl eframe::App for EmeraldNote {
                                 | Key::ArrowLeft
                                 | Key::ArrowRight
                                 | Key::Tab
-                                | Key::Backspace
                                 | Key::Enter
                         );
                         if is_modifier {
@@ -4943,6 +5204,14 @@ impl eframe::App for EmeraldNote {
                             alt: modifiers.alt,
                             meta: modifiers.mac_cmd || modifiers.command,
                         };
+                        if let Some(other) = self.settings.conflict_for(action, &shortcut) {
+                            self.toast = Some(format!(
+                                "{} is already used by {}",
+                                shortcut.display(),
+                                other.label()
+                            ));
+                            self.toast_timer = Some(std::time::Instant::now());
+                        }
                         self.settings.set_shortcut(action, Some(shortcut));
                         let _ = self.settings.save();
                         self.sidebar.editing_shortcut = None;
@@ -5248,7 +5517,7 @@ impl eframe::App for EmeraldNote {
                 if let Some(pos) = pointer {
                     painter.circle_stroke(
                         pos,
-                        ERASE_RADIUS,
+                        self.settings.eraser_size * 0.5,
                         egui::Stroke::new(1.5, egui::Color32::from_gray(200)),
                     );
                 }

@@ -15,11 +15,13 @@ use crate::storage::notes_root;
 /// Open a PDF file using a native file dialog (AppleScript on macOS),
 /// render each page to an image using `pdftoppm`, and return them as Item::Image
 /// instances stacked vertically starting at `start_pos`.
-pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Vec<Item>, String> {
+///
+/// `Ok(None)` means the user cancelled the file picker. It is not an error.
+pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Option<Vec<Item>>, String> {
     // Pick a PDF file using AppleScript.
     let file_path = match pick_file_with_applescript() {
         Some(path) => path,
-        None => return Err("No file selected".to_string()),
+        None => return Ok(None),
     };
 
     // Create a temporary directory for rendered pages.
@@ -33,7 +35,7 @@ pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Vec<Item>, Str
         .arg("-r")
         .arg("150") // 150 DPI for good quality
         .arg(&file_path)
-        .arg(output_prefix.to_str().unwrap())
+        .arg(output_prefix.to_string_lossy().as_ref())
         .output()
         .map_err(|e| format!("pdftoppm not found: {}", e))?;
 
@@ -115,7 +117,7 @@ pub fn open_pdf_items(folder_id: &str, start_pos: Pos2) -> Result<Vec<Item>, Str
         return Err("No pages were rendered from PDF".to_string());
     }
 
-    Ok(items)
+    Ok(Some(items))
 }
 
 /// Open a file picker dialog using AppleScript on macOS.
@@ -137,15 +139,18 @@ fn pick_file_with_applescript() -> Option<PathBuf> {
         Err(_) => return None,
     };
 
-    if !output.status.success() {
+    parse_picker_output(output.status.success(), &output.stdout)
+}
+
+/// Turn the AppleScript picker's result into a path, or `None` for cancel.
+fn parse_picker_output(success: bool, stdout: &[u8]) -> Option<PathBuf> {
+    if !success {
         return None;
     }
-
-    let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let path_str = String::from_utf8_lossy(stdout).trim().to_string();
     if path_str.is_empty() {
         return None;
     }
-
     Some(PathBuf::from(path_str))
 }
 
@@ -157,4 +162,23 @@ fn rgba_image_width(img: &image::DynamicImage) -> u32 {
 /// Get height of an image (works with any image type).
 fn rgba_image_height(img: &image::DynamicImage) -> u32 {
     img.height()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_cancel_is_none() {
+        // osascript exits non-zero when the user cancels.
+        assert_eq!(parse_picker_output(false, b""), None);
+        // A successful run with no path is also a cancel.
+        assert_eq!(parse_picker_output(true, b""), None);
+        assert_eq!(parse_picker_output(true, b"   \n"), None);
+    }
+
+    #[test]
+    fn picker_returns_trimmed_path() {
+        let path = parse_picker_output(true, b"/Users/me/Documents/a.pdf\n");
+        assert_eq!(path, Some(PathBuf::from("/Users/me/Documents/a.pdf")));
+    }
 }

@@ -421,16 +421,18 @@ impl Shape {
                         painter.line_segment([screen[0], screen[1]], stroke);
                     }
                     ShapeKind::DashedLine => {
-                        let base_dash = 12.0 * self.line_width;
-                        let base_gap = 8.0 * self.line_width;
-                        let dash = (base_dash * camera.zoom).clamp(5.0, 48.0);
-                        let gap = (base_gap * camera.zoom).clamp(4.0, 32.0);
-                        painter.extend(EguiShape::dashed_line(&screen, stroke, dash, gap));
+                        // The dash pattern is anchored to the line's own start
+                        // point and measured in page units, so panning or
+                        // clipping the ends cannot make it crawl along the line.
+                        // Multiplying by zoom keeps the pattern scaling with it.
+                        let dash = (12.0 * width).max(2.0);
+                        let gap = (8.0 * width).max(1.5);
+                        paint_dashed_segment(painter, viewport, screen[0], screen[1], dash, gap, stroke);
                     }
                     ShapeKind::DottedLine => {
-                        let spacing = (11.0 * self.line_width * camera.zoom).clamp(7.0, 40.0);
-                        let radius = (width * 0.55).max(1.4);
-                        painter.extend(EguiShape::dotted_line(&screen, color, spacing, radius));
+                        let spacing = (11.0 * width).max(3.0);
+                        let radius = (width * 0.55).max(0.75);
+                        paint_dotted_segment(painter, viewport, screen[0], screen[1], spacing, radius, color);
                     }
                     ShapeKind::Arrow => {
                         painter.line_segment([screen[0], screen[1]], stroke);
@@ -551,4 +553,129 @@ fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     }
     let t = ((p - a).dot(ab) / length_sq).clamp(0.0, 1.0);
     p.distance(a + ab * t)
+}
+
+/// Clip a screen-space segment to `rect` using Liang–Barsky.
+///
+/// Returns the clipped ends plus how far the clipped start lies from the
+/// original start. That distance is the dash phase: it keeps the pattern tied
+/// to the page-space line even when one end is off-screen.
+fn clip_segment_to_rect(a: Pos2, b: Pos2, rect: Rect) -> Option<(Pos2, Pos2, f32)> {
+    let d = b - a;
+    let length = d.length();
+    if length < 1e-6 {
+        return None;
+    }
+
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    let p = [-d.x, d.x, -d.y, d.y];
+    let q = [
+        a.x - rect.min.x,
+        rect.max.x - a.x,
+        a.y - rect.min.y,
+        rect.max.y - a.y,
+    ];
+
+    for i in 0..4 {
+        if p[i].abs() < 1e-9 {
+            if q[i] < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q[i] / p[i];
+            if p[i] < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+
+    Some((a + d * t0, a + d * t1, length * t0))
+}
+
+/// Draw a dashed segment whose pattern is locked to the original segment.
+fn paint_dashed_segment(
+    painter: &Painter,
+    viewport: Rect,
+    a: Pos2,
+    b: Pos2,
+    dash: f32,
+    gap: f32,
+    stroke: LineStroke,
+) {
+    let clip = viewport.expand(dash + gap + 4.0);
+    let Some((ca, cb, offset)) = clip_segment_to_rect(a, b, clip) else {
+        return;
+    };
+    let full = cb - ca;
+    let total = full.length();
+    if total < 0.5 {
+        return;
+    }
+    let unit = full / total;
+
+    let cycle = dash + gap;
+    if cycle <= 0.5 {
+        painter.line_segment([ca, cb], stroke);
+        return;
+    }
+
+    let phase = offset % cycle;
+    let mut start = -phase;
+    while start + dash <= 0.0 {
+        start += cycle;
+    }
+
+    while start < total {
+        let from = start.max(0.0);
+        let to = (start + dash).min(total);
+        if to > from {
+            painter.line_segment([ca + unit * from, ca + unit * to], stroke);
+        }
+        start += cycle;
+    }
+}
+
+/// Draw dotted points locked to the original segment, including partial lines.
+fn paint_dotted_segment(
+    painter: &Painter,
+    viewport: Rect,
+    a: Pos2,
+    b: Pos2,
+    spacing: f32,
+    radius: f32,
+    color: Color32,
+) {
+    let clip = viewport.expand(spacing + radius + 4.0);
+    let Some((ca, cb, offset)) = clip_segment_to_rect(a, b, clip) else {
+        return;
+    };
+    let full = cb - ca;
+    let total = full.length();
+    if total < 0.5 || spacing <= 0.5 {
+        return;
+    }
+    let unit = full / total;
+
+    let phase = offset % spacing;
+    let mut distance = -phase;
+    while distance < 0.0 {
+        distance += spacing;
+    }
+    while distance <= total {
+        painter.circle_filled(ca + unit * distance, radius, color);
+        distance += spacing;
+    }
 }

@@ -195,117 +195,118 @@ pub fn chevron_down(painter: &Painter, rect: Rect) {
     );
 }
 
-/// Shape dropdown icons (drawn - no SVGs provided)
+/// Shape dropdown icons (drawn - no SVGs provided).
+///
+/// All eight use the same square, margin and plain stroke weight, centred in
+/// the requested rectangle, so the dropdown reads as one set.
+fn shape_stroke(rect: Rect) -> egui::Stroke {
+    egui::Stroke::new((rect.width() * 0.11).max(1.25), theme::ICON)
+}
+
+/// The common drawing box: a centred square with a small margin.
+fn shape_box(rect: Rect) -> Rect {
+    let side = rect.width().min(rect.height());
+    let square = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    square.shrink(side * 0.16)
+}
+
 /// Line
 pub fn line(painter: &Painter, rect: Rect) {
-    let stroke = egui::Stroke::new((rect.width() * 0.12).max(1.5), theme::ICON);
-    let margin = rect.width() * 0.15;
-    painter.line_segment(
-        [rect.min + Vec2::new(margin, rect.height() - margin), rect.max - Vec2::new(margin, margin)],
-        stroke,
-    );
+    let r = shape_box(rect);
+    painter.line_segment([r.left_bottom(), r.right_top()], shape_stroke(rect));
 }
 
 /// DashedLine
 pub fn dashed_line(painter: &Painter, rect: Rect) {
-    let stroke = egui::Stroke::new((rect.width() * 0.12).max(1.5), theme::ICON);
-    let margin = rect.width() * 0.15;
-    let y = rect.center().y;
-    let dash_len = (rect.width() - 2.0 * margin) / 6.0;
-    for i in 0..3 {
-        let x1 = margin + i as f32 * 2.0 * dash_len;
-        let x2 = x1 + dash_len;
+    let r = shape_box(rect);
+    let stroke = shape_stroke(rect);
+    let y = r.center().y;
+    let dash = r.width() / 7.0;
+    let gap = dash * 0.7;
+    let mut x = r.left();
+    while x < r.right() {
+        let end = (x + dash).min(r.right());
         painter.line_segment(
-            [rect.min + Vec2::new(x1, y), rect.min + Vec2::new(x2, y)],
+            [egui::pos2(x, y), egui::pos2(end, y)],
             stroke,
         );
+        x = end + gap;
     }
 }
 
 /// DottedLine
 pub fn dotted_line(painter: &Painter, rect: Rect) {
-    let stroke = egui::Stroke::new((rect.width() * 0.15).max(2.0), theme::ICON);
-    let margin = rect.width() * 0.15;
-    let y = rect.center().y;
-    let dot_spacing = (rect.width() - 2.0 * margin) / 7.0;
-    for i in 0..8 {
-        let x = margin + i as f32 * dot_spacing;
-        painter.circle_filled(rect.min + Vec2::new(x, y), stroke.width * 0.5, theme::ICON);
+    let r = shape_box(rect);
+    let y = r.center().y;
+    let radius = (rect.width() * 0.055).max(0.8);
+    let step = r.width() / 5.0;
+    for i in 0..=5 {
+        painter.circle_filled(
+            egui::pos2(r.left() + i as f32 * step, y),
+            radius,
+            theme::ICON,
+        );
     }
 }
 
-/// Arrow
+/// Arrow (plain stroke: shaft plus an open V head)
 pub fn arrow(painter: &Painter, rect: Rect) {
-    let stroke = egui::Stroke::new((rect.width() * 0.1).max(1.4), theme::ICON);
-    let r = rect.shrink(rect.width() * 0.15);
-    let shaft_w = r.width() * 0.3;
-    let head_h = r.height() * 0.35;
-    // Shaft
-    painter.rect_filled(
-        Rect::from_min_max(
-            egui::pos2(r.center().x - shaft_w * 0.5, r.top()),
-            egui::pos2(r.center().x + shaft_w * 0.5, r.bottom() - head_h),
-        ),
-        0.0,
-        theme::ICON,
+    let r = shape_box(rect);
+    let stroke = shape_stroke(rect);
+    let y = r.center().y;
+    painter.line_segment(
+        [egui::pos2(r.left(), y), egui::pos2(r.right(), y)],
+        stroke,
     );
-    // Head (triangle)
-    let head_tip = egui::pos2(r.center().x, r.bottom());
-    let head_left = egui::pos2(r.center().x - r.width() * 0.35, r.bottom() - head_h);
-    let head_right = egui::pos2(r.center().x + r.width() * 0.35, r.bottom() - head_h);
-    painter.add(egui::Shape::convex_polygon(
-        vec![head_tip, head_left, head_right],
-        theme::ICON,
-        egui::Stroke::NONE,
-    ));
+    let head = r.width() * 0.28;
+    painter.line_segment(
+        [egui::pos2(r.right() - head, y - head), egui::pos2(r.right(), y)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(r.right() - head, y + head), egui::pos2(r.right(), y)],
+        stroke,
+    );
 }
 
-/// DoubleArrow
+/// DoubleArrow (plain stroke: shaft plus two open V heads)
 pub fn double_arrow(painter: &Painter, rect: Rect) {
-    let stroke = egui::Stroke::new((rect.width() * 0.1).max(1.4), theme::ICON);
-    let r = rect.shrink(rect.width() * 0.15);
-    let shaft_w = r.width() * 0.25;
-    let head_h = r.height() * 0.3;
-    // Top arrow (pointing up)
-    painter.rect_filled(
-        Rect::from_min_max(
-            egui::pos2(r.center().x - shaft_w * 0.5, r.top()),
-            egui::pos2(r.center().x + shaft_w * 0.5, r.center().y - head_h),
-        ),
-        0.0,
-        theme::ICON,
+    let r = shape_box(rect);
+    let stroke = shape_stroke(rect);
+    let y = r.center().y;
+    painter.line_segment(
+        [egui::pos2(r.left(), y), egui::pos2(r.right(), y)],
+        stroke,
     );
-    let tip1 = egui::pos2(r.center().x, r.top());
-    let left1 = egui::pos2(r.center().x - r.width() * 0.3, r.top() + head_h);
-    let right1 = egui::pos2(r.center().x + r.width() * 0.3, r.top() + head_h);
-    painter.add(egui::Shape::convex_polygon(vec![tip1, left1, right1], theme::ICON, egui::Stroke::NONE));
-    // Bottom arrow (pointing down)
-    painter.rect_filled(
-        Rect::from_min_max(
-            egui::pos2(r.center().x - shaft_w * 0.5, r.center().y + head_h),
-            egui::pos2(r.center().x + shaft_w * 0.5, r.bottom()),
-        ),
-        0.0,
-        theme::ICON,
+    let head = r.width() * 0.24;
+    painter.line_segment(
+        [egui::pos2(r.left() + head, y - head), egui::pos2(r.left(), y)],
+        stroke,
     );
-    let tip2 = egui::pos2(r.center().x, r.bottom());
-    let left2 = egui::pos2(r.center().x - r.width() * 0.3, r.bottom() - head_h);
-    let right2 = egui::pos2(r.center().x + r.width() * 0.3, r.bottom() - head_h);
-    painter.add(egui::Shape::convex_polygon(vec![tip2, left2, right2], theme::ICON, egui::Stroke::NONE));
+    painter.line_segment(
+        [egui::pos2(r.left() + head, y + head), egui::pos2(r.left(), y)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(r.right() - head, y - head), egui::pos2(r.right(), y)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(r.right() - head, y + head), egui::pos2(r.right(), y)],
+        stroke,
+    );
 }
 
 /// Rectangle
 pub fn rectangle(painter: &Painter, rect: Rect) {
-    let stroke = egui::Stroke::new((rect.width() * 0.1).max(1.4), theme::ICON);
-    let r = rect.shrink(rect.width() * 0.15);
-    let radius = (r.width() * 0.08) as u8;
-    painter.rect_stroke(r, radius, stroke, egui::StrokeKind::Middle);
+    let r = shape_box(rect);
+    painter.rect_stroke(r, 1.0, shape_stroke(rect), egui::StrokeKind::Middle);
 }
 
 /// Ellipse
 pub fn ellipse(painter: &Painter, rect: Rect) {
-    let stroke = egui::Stroke::new((rect.width() * 0.1).max(1.4), theme::ICON);
-    let r = rect.shrink(rect.width() * 0.15);
+    let r = shape_box(rect);
+    let stroke = shape_stroke(rect);
     let center = r.center();
     let rx = r.width() * 0.5;
     let ry = r.height() * 0.5;
@@ -318,57 +319,34 @@ pub fn ellipse(painter: &Painter, rect: Rect) {
     painter.add(egui::Shape::closed_line(points, stroke));
 }
 
-/// Axes (crosshair)
+/// Axes (X/Y crosshair with open arrow tips)
 pub fn axes(painter: &Painter, rect: Rect) {
-    let stroke = egui::Stroke::new((rect.width() * 0.1).max(1.4), theme::ICON);
-    let center = rect.center();
-    let r = rect.width().min(rect.height()) * 0.35;
-    // Vertical line
+    let r = shape_box(rect);
+    let stroke = shape_stroke(rect);
+    let origin = egui::pos2(r.left(), r.bottom());
+    let top = egui::pos2(r.left(), r.top());
+    let right = egui::pos2(r.right(), r.bottom());
+
+    painter.line_segment([origin, right], stroke);
+    painter.line_segment([origin, top], stroke);
+
+    let head = r.width() * 0.22;
+    // Y arrow head
     painter.line_segment(
-        [center + Vec2::new(0.0, -r), center + Vec2::new(0.0, r)],
-        stroke,
-    );
-    // Horizontal line
-    painter.line_segment(
-        [center + Vec2::new(-r, 0.0), center + Vec2::new(r, 0.0)],
-        stroke,
-    );
-    // Arrow tips on ends
-    let tip_len = r * 0.15;
-    // Top
-    painter.line_segment(
-        [center + Vec2::new(-tip_len, -r + tip_len), center + Vec2::new(0.0, -r)],
+        [egui::pos2(top.x - head, top.y + head), top],
         stroke,
     );
     painter.line_segment(
-        [center + Vec2::new(tip_len, -r + tip_len), center + Vec2::new(0.0, -r)],
+        [egui::pos2(top.x + head, top.y + head), top],
         stroke,
     );
-    // Bottom
+    // X arrow head
     painter.line_segment(
-        [center + Vec2::new(-tip_len, r - tip_len), center + Vec2::new(0.0, r)],
-        stroke,
-    );
-    painter.line_segment(
-        [center + Vec2::new(tip_len, r - tip_len), center + Vec2::new(0.0, r)],
-        stroke,
-    );
-    // Left
-    painter.line_segment(
-        [center + Vec2::new(-r + tip_len, -tip_len), center + Vec2::new(-r, 0.0)],
+        [egui::pos2(right.x - head, right.y - head), right],
         stroke,
     );
     painter.line_segment(
-        [center + Vec2::new(-r + tip_len, tip_len), center + Vec2::new(-r, 0.0)],
-        stroke,
-    );
-    // Right
-    painter.line_segment(
-        [center + Vec2::new(r - tip_len, -tip_len), center + Vec2::new(r, 0.0)],
-        stroke,
-    );
-    painter.line_segment(
-        [center + Vec2::new(r - tip_len, tip_len), center + Vec2::new(r, 0.0)],
+        [egui::pos2(right.x - head, right.y + head), right],
         stroke,
     );
 }

@@ -670,7 +670,7 @@ impl SidebarState {
                 ui.add_space(8.0);
                 ui.heading("Keyboard Shortcuts");
                 ui.add_space(4.0);
-                ui.label("Click a shortcut to change it. Press Escape to clear.");
+                ui.label("Click a shortcut, then press a key or combination (e.g. Shift+L, Cmd+Shift+1). Escape cancels.");
                 ui.add_space(8.0);
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -683,6 +683,9 @@ impl SidebarState {
                         Action::ToolText,
                         Action::ToolEraser,
                         Action::ToolEyedropper,
+                        Action::ToolZoom,
+                        Action::ToolLasso,
+                        Action::ToolShape,
                     ] {
                         self.shortcut_row(ui, act, &mut action, settings);
                     }
@@ -708,6 +711,41 @@ impl SidebarState {
                         Action::ShapeRectangle,
                         Action::ShapeEllipse,
                         Action::ShapeAxes,
+                    ] {
+                        self.shortcut_row(ui, act, &mut action, settings);
+                    }
+
+                    ui.add_space(12.0);
+                    // Import shortcuts
+                    ui.strong("Import");
+                    ui.add_space(4.0);
+                    for act in [Action::ImportPdf, Action::ImportImage] {
+                        self.shortcut_row(ui, act, &mut action, settings);
+                    }
+
+                    ui.add_space(12.0);
+                    // Page/Folder navigation
+                    ui.strong("Pages & Folders");
+                    ui.add_space(4.0);
+                    for act in [
+                        Action::OpenPage1,
+                        Action::OpenPage2,
+                        Action::OpenPage3,
+                        Action::OpenPage4,
+                        Action::OpenPage5,
+                        Action::OpenPage6,
+                        Action::OpenPage7,
+                        Action::OpenPage8,
+                        Action::OpenPage9,
+                        Action::OpenFolder1,
+                        Action::OpenFolder2,
+                        Action::OpenFolder3,
+                        Action::OpenFolder4,
+                        Action::OpenFolder5,
+                        Action::OpenFolder6,
+                        Action::OpenFolder7,
+                        Action::OpenFolder8,
+                        Action::OpenFolder9,
                     ] {
                         self.shortcut_row(ui, act, &mut action, settings);
                     }
@@ -764,9 +802,24 @@ impl SidebarState {
             .get_shortcut(action)
             .or_else(|| action.default_shortcut());
         let display = current
+            .as_ref()
             .map(|s| s.display())
             .unwrap_or_else(|| "unset".to_string());
         let is_custom = settings.get_shortcut(action).is_some();
+
+        // Check for conflicts: does any other action use the same shortcut?
+        let conflict_action = if let Some(sc) = current.as_ref() {
+            Action::ALL.iter().find(|&&other| {
+                other != action
+                    && settings
+                        .get_shortcut(other)
+                        .or_else(|| other.default_shortcut())
+                        .map(|other_sc| other_sc == *sc)
+                        .unwrap_or(false)
+            })
+        } else {
+            None
+        };
 
         ui.horizontal(|ui| {
             ui.label(action.label());
@@ -808,14 +861,40 @@ impl SidebarState {
                         shortcut: None,
                     });
                 }
+
+                // Conflict warning icon.
+                if let Some(conflict) = conflict_action {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("⚠").color(egui::Color32::from_rgb(255, 100, 100)))
+                        .on_hover_text(format!("Also used by: {}", conflict.label()));
+                }
             });
         });
 
-        // If we're editing this shortcut, show a hint.
+        // If we're editing this shortcut, show a hint and any modifiers held now.
         if self.editing_shortcut == Some(action) {
+            let mods = ui.input(|i| i.modifiers);
+            let mut held = Vec::new();
+            if mods.mac_cmd || mods.command {
+                held.push("Cmd");
+            }
+            if mods.ctrl {
+                held.push("Ctrl");
+            }
+            if mods.shift {
+                held.push("Shift");
+            }
+            if mods.alt {
+                held.push("Alt");
+            }
+            let hint = if held.is_empty() {
+                "Press the new key combination... (Escape to cancel)".to_string()
+            } else {
+                format!("Holding {} — press a key (Escape to cancel)", held.join("+"))
+            };
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
-                ui.weak("Press the new key combination... (Escape to cancel)");
+                ui.weak(hint);
             });
             ui.add_space(4.0);
         }
