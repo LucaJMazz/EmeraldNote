@@ -716,12 +716,16 @@ impl SidebarState {
         let mut action = None;
         let mut close = false;
 
+        // Compute window height as ~60% of viewport height, with sensible bounds
+        let viewport_rect = ctx.input(|i| i.viewport_rect());
+        let window_height = (viewport_rect.height() * 0.6).clamp(300.0, 700.0);
+
         egui::Window::new("Settings")
-            .id(Id::unique("settings_dialog"))
+            .id(Id::unique("settings_dialog_v2")) // New ID to avoid old saved size
             .collapsible(false)
             .resizable(true)
             .default_width(500.0)
-            .default_height(600.0)
+            .default_height(window_height)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 // Reserve space for the bottom buttons

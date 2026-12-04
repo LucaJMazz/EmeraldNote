@@ -3887,7 +3887,8 @@ impl EmeraldNote {
                 let mut resized = shape.clone();
                 // Scale in local (rotated) frame to preserve rotation
                 resized.scale_local(anchor, sx, sy);
-                resized.normalize();
+                // Do NOT call normalize() here - it would destroy the rotation by
+                // reordering points to be axis-aligned in world space.
                 Some(Change::Shape(resized))
             }
             (StartShape::Shape(shape), TransformKind::Rotate) => {
@@ -4172,7 +4173,8 @@ impl EmeraldNote {
                     let mut resized = shape.clone();
                     // Scale in local (rotated) frame to preserve rotation
                     resized.scale_local(anchor, sx, sy);
-                    resized.normalize();
+                    // Do NOT call normalize() here - it would destroy the rotation by
+                    // reordering points to be axis-aligned in world space.
                     Some(Change::Shape(resized))
                 }
                 (StartShape::Shape(shape), TransformKind::Rotate) => {
