@@ -716,22 +716,26 @@ impl SidebarState {
         let mut action = None;
         let mut close = false;
 
-        // Compute window height as ~60% of viewport height, with sensible bounds
+        // Compute the height from the current app window every frame.  A new
+        // id plus a fixed size means egui cannot restore an old remembered
+        // height from an earlier run.  Keep a sensible minimum but allow the
+        // dialog to grow with large windows (and never exceed the viewport by
+        // more than the title bar/margins need).
         let viewport_rect = ctx.input(|i| i.viewport_rect());
-        let window_height = (viewport_rect.height() * 0.6).clamp(300.0, 700.0);
+        let max_height = (viewport_rect.height() - 80.0).max(320.0);
+        let window_height = (viewport_rect.height() * 0.6).clamp(320.0, max_height);
 
         egui::Window::new("Settings")
-            .id(Id::unique("settings_dialog_v2")) // New ID to avoid old saved size
+            .id(Id::unique("settings_dialog_v3"))
             .collapsible(false)
-            .resizable(true)
-            .default_width(500.0)
-            .default_height(window_height)
+            .resizable(false)
+            .fixed_size(Vec2::new(520.0, window_height))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 // Reserve space for the bottom buttons
-                let button_height = 40.0;
+                let button_height = 36.0;
                 let spacing = 16.0;
-                let reserved_height = button_height + spacing + 8.0;
+                let reserved_height = button_height + spacing + 24.0;
 
                 ui.add_space(8.0);
                 ui.heading("Keyboard Shortcuts");

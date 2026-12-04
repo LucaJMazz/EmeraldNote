@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Color32, CursorIcon, Key, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect, Vec2,
+    self, Color32, CursorIcon, Key, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect,
 };
 
 use crate::calculator::Calculator;
@@ -3684,14 +3684,7 @@ impl EmeraldNote {
         let Some(item) = self.doc.items.iter().find(|item| item.id() == id) else {
             return;
         };
-        let start_rect = match item.as_ref() {
-            Item::Image(img) => {
-                // Use rotated bounds for images so handles are in the right place
-                let corners = img.rotated_bounds();
-                Rect::from_points(&corners)
-            }
-            _ => item.bounds(ctx),
-        };
+        let start_rect = item.bounds(ctx);
         let start = match &**item {
             Item::Stroke(stroke) => StartShape::Stroke(stroke.points.clone()),
             Item::Text(text) => StartShape::Text {
@@ -3741,7 +3734,9 @@ impl EmeraldNote {
                 ))
             }
             (StartShape::Stroke(points), TransformKind::Resize(handle)) => {
-                let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
+                let mods = ctx.input(|i| i.modifiers);
+                let (anchor, sx, sy) =
+                    select::resize_factors(drag.start_rect, handle, pointer, &mods);
                 // The line gets thicker or thinner with the box.
                 let width_scale = ((sx.abs() + sy.abs()) * 0.5).max(0.05);
 
@@ -3802,7 +3797,15 @@ impl EmeraldNote {
                 },
                 TransformKind::Resize(handle),
             ) => {
-                let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
+                // Text keeps its own behaviour: a corner may change width and
+                // height independently, then the font uses a uniform factor.
+                let mods = ctx.input(|i| i.modifiers);
+                let independent = egui::Modifiers {
+                    shift: true,
+                    ..mods
+                };
+                let (anchor, sx, sy) =
+                    select::resize_factors(drag.start_rect, handle, pointer, &independent);
 
                 // Use uniform scale for text (average of sx, sy) for more intuitive feel.
                 // Only use independent sx/sy for non-corner handles.
@@ -3856,39 +3859,11 @@ impl EmeraldNote {
                 Some(Change::Shape(moved))
             }
             (StartShape::Shape(shape), TransformKind::Resize(handle)) => {
-                // Compute the shape's local unrotated rect in world space
-                let local_rect = match &shape.body {
-                    crate::shape::Body::Points(points) if points.len() >= 4 => {
-                        // Rectangle: width = distance between first two points, height = distance between first and last
-                        let width = (points[1] - points[0]).length();
-                        let height = (points[3] - points[0]).length();
-                        Rect::from_center_size(shape.center(), Vec2::new(width, height))
-                    }
-                    crate::shape::Body::Ellipse { center, u, v } => {
-                        // Ellipse: u and v are axis vectors
-                        let width = u.length() * 2.0;
-                        let height = v.length() * 2.0;
-                        Rect::from_center_size(*center, Vec2::new(width, height))
-                    }
-                    _ => {
-                        // Fallback: use the rotated AABB
-                        drag.start_rect
-                    }
-                };
-                // Compute scaling factors in the shape's local frame
-                let (anchor, sx, sy) = Self::resize_factors_shape(
-                    drag.start_rect, 
-                    handle, 
-                    pointer, 
-                    shape.rotation(), 
-                    shape.center(),
-                    local_rect
-                );
+                let mods = ctx.input(|i| i.modifiers);
+                let (anchor, sx, sy) =
+                    select::resize_factors(drag.start_rect, handle, pointer, &mods);
                 let mut resized = shape.clone();
-                // Scale in local (rotated) frame to preserve rotation
-                resized.scale_local(anchor, sx, sy);
-                // Do NOT call normalize() here - it would destroy the rotation by
-                // reordering points to be axis-aligned in world space.
+                resized.scale(anchor, sx, sy);
                 Some(Change::Shape(resized))
             }
             (StartShape::Shape(shape), TransformKind::Rotate) => {
@@ -3908,20 +3883,14 @@ impl EmeraldNote {
             }
             (StartShape::Image(image), TransformKind::Resize(handle)) => {
                 let mods = ctx.input(|i| i.modifiers);
-                // Use rotated bounds for handle hit-testing, but compute factors in local space
-                let rotated_bounds = image.rotated_bounds();
-                let start_rect = Rect::from_points(&rotated_bounds);
-                // The local rect is the unrotated image centered at visual_center
-                let local_rect = Rect::from_center_size(image.visual_center(), Vec2::new(image.width, image.height));
                 let (anchor, sx, sy) =
-                    Self::resize_factors_image(start_rect, handle, pointer, mods, image.rotation, image.visual_center(), local_rect);
+                    select::resize_factors(drag.start_rect, handle, pointer, &mods);
                 let mut resized = image.clone();
-                // Scale in local (rotated) frame to preserve rotation
-                resized.scale_local(anchor, sx, sy);
+                resized.scale(anchor, sx, sy);
                 Some(Change::Image(resized))
             }
             (StartShape::Image(image), TransformKind::Rotate) => {
-                let center = image.visual_center();
+                let center = image.center();
                 let start_angle = (drag.start_pointer - center).angle();
                 let now_angle = (pointer - center).angle();
                 let mut rotated = image.clone();
@@ -4056,7 +4025,9 @@ impl EmeraldNote {
                     ))
                 }
                 (StartShape::Stroke(points), TransformKind::Resize(handle)) => {
-                    let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
+                    let mods = ctx.input(|i| i.modifiers);
+                    let (anchor, sx, sy) =
+                        select::resize_factors(drag.start_rect, handle, pointer, &mods);
                     let width_scale = ((sx.abs() + sy.abs()) * 0.5).max(0.05);
                     Some(Change::Stroke(
                         points
@@ -4097,7 +4068,13 @@ impl EmeraldNote {
                     })
                 }
                 (StartShape::Text { pos, width, font_size, text }, TransformKind::Resize(handle)) => {
-                    let (anchor, sx, sy) = Self::resize_factors(drag.start_rect, handle, pointer);
+                    let mods = ctx.input(|i| i.modifiers);
+                    let independent = egui::Modifiers {
+                        shift: true,
+                        ..mods
+                    };
+                    let (anchor, sx, sy) =
+                        select::resize_factors(drag.start_rect, handle, pointer, &independent);
                     let (scale_x, scale_y) = handle.scales();
                     let uniform_scale = if scale_x && scale_y {
                         (sx.abs() * sy.abs()).sqrt() * (if sx * sy >= 0.0 { 1.0 } else { -1.0 })
@@ -4142,39 +4119,11 @@ impl EmeraldNote {
                     Some(Change::Shape(moved))
                 }
                 (StartShape::Shape(shape), TransformKind::Resize(handle)) => {
-                    // Compute the shape's local unrotated rect in world space
-                    let local_rect = match &shape.body {
-                        crate::shape::Body::Points(points) if points.len() >= 4 => {
-                            // Rectangle: width = distance between first two points, height = distance between first and last
-                            let width = (points[1] - points[0]).length();
-                            let height = (points[3] - points[0]).length();
-                            Rect::from_center_size(shape.center(), Vec2::new(width, height))
-                        }
-                        crate::shape::Body::Ellipse { center, u, v } => {
-                            // Ellipse: u and v are axis vectors
-                            let width = u.length() * 2.0;
-                            let height = v.length() * 2.0;
-                            Rect::from_center_size(*center, Vec2::new(width, height))
-                        }
-                        _ => {
-                            // Fallback: use the rotated AABB
-                            drag.start_rect
-                        }
-                    };
-                    // Compute scaling factors in the shape's local frame
-                    let (anchor, sx, sy) = Self::resize_factors_shape(
-                        drag.start_rect,
-                        handle,
-                        pointer,
-                        shape.rotation(),
-                        shape.center(),
-                        local_rect
-                    );
+                    let mods = ctx.input(|i| i.modifiers);
+                    let (anchor, sx, sy) =
+                        select::resize_factors(drag.start_rect, handle, pointer, &mods);
                     let mut resized = shape.clone();
-                    // Scale in local (rotated) frame to preserve rotation
-                    resized.scale_local(anchor, sx, sy);
-                    // Do NOT call normalize() here - it would destroy the rotation by
-                    // reordering points to be axis-aligned in world space.
+                    resized.scale(anchor, sx, sy);
                     Some(Change::Shape(resized))
                 }
                 (StartShape::Shape(shape), TransformKind::Rotate) => {
@@ -4192,20 +4141,14 @@ impl EmeraldNote {
                 }
                 (StartShape::Image(image), TransformKind::Resize(handle)) => {
                     let mods = ctx.input(|i| i.modifiers);
-                    // Use rotated bounds for handle hit-testing, but compute factors in local space
-                    let rotated_bounds = image.rotated_bounds();
-                    let start_rect = Rect::from_points(&rotated_bounds);
-                    // The local rect is the unrotated image centered at visual_center
-                    let local_rect = Rect::from_center_size(image.visual_center(), Vec2::new(image.width, image.height));
                     let (anchor, sx, sy) =
-                        Self::resize_factors_image(start_rect, handle, pointer, mods, image.rotation, image.visual_center(), local_rect);
+                        select::resize_factors(drag.start_rect, handle, pointer, &mods);
                     let mut resized = image.clone();
-                    // Scale in local (rotated) frame to preserve rotation
-                    resized.scale_local(anchor, sx, sy);
+                    resized.scale(anchor, sx, sy);
                     Some(Change::Image(resized))
                 }
                 (StartShape::Image(image), TransformKind::Rotate) => {
-                    let center = image.visual_center();
+                    let center = image.center();
                     let start_angle = (drag.start_pointer - center).angle();
                     let now_angle = (pointer - center).angle();
                     let mut rotated = image.clone();
@@ -4349,32 +4292,18 @@ impl EmeraldNote {
         // Get pixel data first (releases mutable borrow immediately)
         let (img_width, img_height, pixels) = self.get_image_pixels(image)?;
         
-        // Convert world position to image coordinates
-        let center = image.bounds().center();
-        let v = world - center;
-        let (sin, cos) = (-image.rotation).sin_cos();
-        let local = center + Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos);
-        let bounds = image.bounds();
-        let local_in_bounds = local - bounds.min;
-        
-        // Check if point is within image display bounds
-        if local_in_bounds.x < 0.0 || local_in_bounds.y < 0.0 ||
-           local_in_bounds.x >= image.width || local_in_bounds.y >= image.height {
-            return None;
-        }
-        
-        // Convert to pixel coordinates
-        let px = (local_in_bounds.x / image.width * img_width as f32) as u32;
-        let py = (local_in_bounds.y / image.height * img_height as f32) as u32;
-        
+        // Convert world position to normalised image coordinates.  This works
+        // for rotated and sheared images because it inverts the same 2x2
+        // transform used for drawing.
+        let uv = image.uv_at(world)?;
+        let px = (uv.x * img_width as f32).floor() as u32;
+        let py = (uv.y * img_height as f32).floor() as u32;
+
         // Check bounds
         if px >= img_width || py >= img_height {
             return None;
         }
-        
-        // Get pixel data (clone the Arc to avoid borrow issues)
-        let (_, _, pixels) = self.get_image_pixels(image)?;
-        
+
         let idx = (py * img_width + px) as usize * 4;
         if idx + 3 >= pixels.len() {
             return None;
@@ -4793,9 +4722,8 @@ impl EmeraldNote {
                     .count()
             }
             Item::Image(image) => {
-                // Sample points along the image bounds
-                let bounds = image.bounds();
-                self.sample_rect_outline(bounds)
+                // Sample points along the transformed image outline.
+                self.sample_image_outline(image)
                     .iter()
                     .filter(|p| point_in_polygon(**p, loop_points))
                     .count()
@@ -4813,8 +4741,7 @@ impl EmeraldNote {
                 self.sample_rect_outline(bounds).len().max(1)
             }
             Item::Image(image) => {
-                let bounds = image.bounds();
-                self.sample_rect_outline(bounds).len().max(1)
+                self.sample_image_outline(image).len().max(1)
             }
         }
     }
@@ -4868,6 +4795,16 @@ impl EmeraldNote {
             rect.right_bottom(),
             rect.left_bottom(),
         ];
+        for i in 0..4 {
+            points.extend(sample_segment(corners[i], corners[(i + 1) % 4], 8));
+        }
+        points
+    }
+
+    /// Sample the (possibly rotated or sheared) image outline.
+    fn sample_image_outline(&self, image: &Image) -> Vec<Pos2> {
+        let corners = image.corners();
+        let mut points = Vec::new();
         for i in 0..4 {
             points.extend(sample_segment(corners[i], corners[(i + 1) % 4], 8));
         }
@@ -5294,293 +5231,6 @@ fn handles_usable(box_on_screen: Rect) -> bool {
     box_on_screen.width() >= MIN_HANDLE_BOX || box_on_screen.height() >= MIN_HANDLE_BOX
 }
 
-/// Work out how far a resize handle has been dragged.
-///
-/// Returns the fixed point (the opposite side of the box) and the stretch
-/// factor for each axis: 1.0 means "unchanged", 2.0 "twice as wide".
-fn resize_factors(rect: Rect, handle: Handle, pointer: Pos2) -> (Pos2, f32, f32) {
-    let anchor = handle.anchor(rect);
-    let moving = handle.position(rect);
-    let (scale_x, scale_y) = handle.scales();
-
-    let sx = if scale_x && (moving.x - anchor.x).abs() > 1e-4 {
-        // Allow negative scaling (flipping) but clamp magnitude to prevent extreme values
-        let raw_sx = (pointer.x - anchor.x) / (moving.x - anchor.x);
-        raw_sx.clamp(-20.0, 20.0)
-    } else {
-        1.0
-    };
-    let sy = if scale_y && (moving.y - anchor.y).abs() > 1e-4 {
-        let raw_sy = (pointer.y - anchor.y) / (moving.y - anchor.y);
-        raw_sy.clamp(-20.0, 20.0)
-    } else {
-        1.0
-    };
-    (anchor, sx, sy)
-}
-
-/// Photoshop-style resize factors for images, computed in the image's LOCAL frame.
-///
-/// This ensures that scaling a rotated image works correctly: the cursor movement
-/// is interpreted in the image's unrotated coordinate system.
-///
-/// `rect` is the rotated bounding box in world space (for handle hit-testing).
-/// `local_rect` is the unrotated image rect in world space (centered at visual_center, size = width x height).
-///
-/// Modifiers:
-/// - Default (corner): maintain aspect ratio, opposite corner fixed
-/// - Shift (corner): free stretch (independent width/height)
-/// - Alt/Option (corner): scale from center, maintain aspect ratio
-/// - Shift+Alt (corner): free stretch from center
-/// - Edge handles: stretch only that direction (Shift has no effect)
-/// - Alt/Option (edge): scale from center (opposite edge fixed)
-/// - Shift+Alt (edge): scale from center
-fn resize_factors_image(
-    rect: Rect,
-    handle: Handle,
-    pointer: Pos2,
-    mods: egui::Modifiers,
-    rotation: f32,
-    center: Pos2,
-    local_rect: Rect,
-) -> (Pos2, f32, f32) {
-    // Transform pointer to local (unrotated) space
-    let (sin, cos) = (-rotation).sin_cos();
-    let local_pointer = center + Vec2::new(
-        (pointer.x - center.x) * cos - (pointer.y - center.y) * sin,
-        (pointer.x - center.x) * sin + (pointer.y - center.y) * cos,
-    );
-    
-    // Use the provided local_rect (unrotated image in world space)
-    let unrotated_rect = local_rect;
-    
-    let shift = mods.shift;
-    let alt = mods.alt;
-    let is_corner = handle.scales() == (true, true);
-
-    if is_corner {
-        // Corner handle: can scale both axes
-        let anchor = if alt {
-            // Alt: scale from center
-            unrotated_rect.center()
-        } else {
-            // Default: opposite corner fixed
-            handle.anchor(unrotated_rect)
-        };
-        let moving = handle.position(unrotated_rect);
-
-        // Convert anchor and moving to LOCAL space
-        let local_anchor = center + Vec2::new(
-            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
-        );
-        let local_moving = center + Vec2::new(
-            (moving.x - center.x) * cos - (moving.y - center.y) * sin,
-            (moving.x - center.x) * sin + (moving.y - center.y) * cos,
-        );
-
-        let sx = if (local_moving.x - local_anchor.x).abs() > 1e-4 {
-            let raw_sx = (local_pointer.x - local_anchor.x) / (local_moving.x - local_anchor.x);
-            raw_sx.clamp(-20.0, 20.0)
-        } else {
-            1.0
-        };
-        let sy = if (local_moving.y - local_anchor.y).abs() > 1e-4 {
-            let raw_sy = (local_pointer.y - local_anchor.y) / (local_moving.y - local_anchor.y);
-            raw_sy.clamp(-20.0, 20.0)
-        } else {
-            1.0
-        };
-
-        if shift {
-            // Shift: free stretch (independent)
-            // Return anchor in WORLD coordinates for scale_local
-            let world_anchor = center + Vec2::new(
-                (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-                (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
-            );
-            let (cos, sin) = rotation.sin_cos();
-            (world_anchor, sx, sy)
-        } else {
-            // Default: maintain aspect ratio
-            let scale = (sx.abs() * sy.abs()).sqrt() * (if sx * sy >= 0.0 { 1.0 } else { -1.0 });
-            let world_anchor = center + Vec2::new(
-                (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-                (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
-            );
-            let (cos, sin) = rotation.sin_cos();
-            (world_anchor, scale, scale)
-        }
-    } else {
-        // Edge handle: only one axis scales
-        let (scale_x, scale_y) = handle.scales();
-        let anchor = if alt {
-            // Alt: scale from center (opposite edge fixed)
-            unrotated_rect.center()
-        } else {
-            // Default: opposite edge fixed
-            handle.anchor(unrotated_rect)
-        };
-        let moving = handle.position(unrotated_rect);
-
-        // Convert anchor and moving to LOCAL space
-        let local_anchor = center + Vec2::new(
-            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
-        );
-        let local_moving = center + Vec2::new(
-            (moving.x - center.x) * cos - (moving.y - center.y) * sin,
-            (moving.x - center.x) * sin + (moving.y - center.y) * cos,
-        );
-
-        let sx = if scale_x && (local_moving.x - local_anchor.x).abs() > 1e-4 {
-            let raw_sx = (local_pointer.x - local_anchor.x) / (local_moving.x - local_anchor.x);
-            raw_sx.clamp(-20.0, 20.0)
-        } else {
-            1.0
-        };
-        let sy = if scale_y && (local_moving.y - local_anchor.y).abs() > 1e-4 {
-            let raw_sy = (local_pointer.y - local_anchor.y) / (local_moving.y - local_anchor.y);
-            raw_sy.clamp(-20.0, 20.0)
-        } else {
-            1.0
-        };
-        
-        let world_anchor = center + Vec2::new(
-            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
-        );
-        let (cos, sin) = rotation.sin_cos();
-        (world_anchor, sx, sy)
-    }
-}
-
-/// Photoshop-style resize factors for shapes, computed in the shape's LOCAL frame.
-///
-/// This ensures that scaling a rotated shape works correctly: the cursor movement
-/// is interpreted in the shape's unrotated coordinate system.
-///
-/// `rect` is the rotated bounding box in world space (for handle hit-testing).
-/// `local_rect` is the unrotated shape rect in world space (centered at shape center, size = local width x height).
-///
-/// Modifiers:
-/// - Default (corner): maintain aspect ratio, opposite corner fixed
-/// - Shift (corner): free stretch (independent width/height)
-/// - Alt/Option (corner): scale from center, maintain aspect ratio
-/// - Shift+Alt (corner): free stretch from center
-/// - Edge handles: stretch only that direction (Shift has no effect)
-/// - Alt/Option (edge): scale from center (opposite edge fixed)
-/// - Shift+Alt (edge): scale from center
-fn resize_factors_shape(
-    rect: Rect,
-    handle: Handle,
-    pointer: Pos2,
-    rotation: f32,
-    center: Pos2,
-    local_rect: Rect,
-) -> (Pos2, f32, f32) {
-    // Transform pointer to local (unrotated) space
-    let (sin, cos) = (-rotation).sin_cos();
-    let local_pointer = center + Vec2::new(
-        (pointer.x - center.x) * cos - (pointer.y - center.y) * sin,
-        (pointer.x - center.x) * sin + (pointer.y - center.y) * cos,
-    );
-    
-    // Use the provided local_rect (unrotated shape in world space)
-    let unrotated_rect = local_rect;
-    
-    let shift = false; // Shapes don't have Shift modifier for free stretch (handled differently)
-    let alt = false;   // Alt is handled by the caller via anchor selection
-    let is_corner = handle.scales() == (true, true);
-
-    if is_corner {
-        // Corner handle: can scale both axes
-        let anchor = unrotated_rect.center(); // For shapes, Alt is handled by caller
-        let moving = handle.position(unrotated_rect);
-
-        // Convert anchor and moving to LOCAL space
-        let local_anchor = center + Vec2::new(
-            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
-        );
-        let local_moving = center + Vec2::new(
-            (moving.x - center.x) * cos - (moving.y - center.y) * sin,
-            (moving.x - center.x) * sin + (moving.y - center.y) * cos,
-        );
-
-        let sx = if (local_moving.x - local_anchor.x).abs() > 1e-4 {
-            let raw_sx = (local_pointer.x - local_anchor.x) / (local_moving.x - local_anchor.x);
-            raw_sx.clamp(-20.0, 20.0)
-        } else {
-            1.0
-        };
-        let sy = if (local_moving.y - local_anchor.y).abs() > 1e-4 {
-            let raw_sy = (local_pointer.y - local_anchor.y) / (local_moving.y - local_anchor.y);
-            raw_sy.clamp(-20.0, 20.0)
-        } else {
-            1.0
-        };
-
-        // Return anchor in WORLD coordinates for scale_local
-        let world_anchor = center + Vec2::new(
-            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
-        );
-        (world_anchor, sx, sy)
-    } else {
-        // Edge handle: only one axis scales
-        let (scale_x, scale_y) = handle.scales();
-        let anchor = handle.anchor(unrotated_rect); // Opposite edge fixed
-        let moving = handle.position(unrotated_rect);
-
-        // Convert anchor and moving to LOCAL space
-        let local_anchor = center + Vec2::new(
-            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
-        );
-        let local_moving = center + Vec2::new(
-            (moving.x - center.x) * cos - (moving.y - center.y) * sin,
-            (moving.x - center.x) * sin + (moving.y - center.y) * cos,
-        );
-
-        let sx = if scale_x && (local_moving.x - local_anchor.x).abs() > 1e-4 {
-            let raw_sx = (local_pointer.x - local_anchor.x) / (local_moving.x - local_anchor.x);
-            raw_sx.clamp(-20.0, 20.0)
-        } else {
-            1.0
-        };
-        let sy = if scale_y && (local_moving.y - local_anchor.y).abs() > 1e-4 {
-            let raw_sy = (local_pointer.y - local_anchor.y) / (local_moving.y - local_anchor.y);
-            raw_sy.clamp(-20.0, 20.0)
-        } else {
-            1.0
-        };
-        
-        let world_anchor = center + Vec2::new(
-            (anchor.x - center.x) * cos - (anchor.y - center.y) * sin,
-            (anchor.x - center.x) * sin + (anchor.y - center.y) * cos,
-        );
-        (world_anchor, sx, sy)
-    }
-}
-
-/// Transform a point from world to local space around a center with rotation.
-fn world_to_local(point: Pos2, center: Pos2, rotation: f32) -> Pos2 {
-    let (sin, cos) = (-rotation).sin_cos();
-    center + Vec2::new(
-        (point.x - center.x) * cos - (point.y - center.y) * sin,
-        (point.x - center.x) * sin + (point.y - center.y) * cos,
-    )
-}
-
-/// Transform a point from local to world space around a center with rotation.
-fn local_to_world(point: Pos2, center: Pos2, rotation: f32) -> Pos2 {
-    let (sin, cos) = rotation.sin_cos();
-    center + Vec2::new(
-        (point.x - center.x) * cos - (point.y - center.y) * sin,
-        (point.x - center.x) * sin + (point.y - center.y) * cos,
-    )
-}
     /// Draw a thin dashed line for the lasso preview while drawing.
     fn draw_lasso_preview(&self, painter: &egui::Painter, viewport: Rect) {
         if self.lasso_points.len() < 2 {

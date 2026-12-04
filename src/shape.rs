@@ -18,6 +18,7 @@ use eframe::egui::{
 
 use crate::canvas::Camera;
 use crate::serde_helpers::{deserialize_color32, deserialize_pos2, deserialize_vec2, serialize_color32, serialize_pos2, serialize_vec2};
+use crate::transform;
 use serde::{Deserializer, Serializer};
 use uuid::Uuid;
 
@@ -236,12 +237,11 @@ impl Shape {
                 rect
             }
             Body::Ellipse { center, u, v } => {
-                // The furthest the outline reaches on each axis.
+                // The furthest the outline reaches on each axis.  This is the
+                // exact outline box; `bounds` adds the stroke padding.
                 let x = (u.x * u.x + v.x * v.x).sqrt();
                 let y = (u.y * u.y + v.y * v.y).sqrt();
-                // Add half line width to account for stroke width
-                let hw = self.line_width * 0.5;
-                Rect::from_center_size(*center, Vec2::new(2.0 * x + hw * 2.0, 2.0 * y + hw * 2.0))
+                Rect::from_center_size(*center, Vec2::new(2.0 * x, 2.0 * y))
             }
         }
     }
@@ -250,6 +250,13 @@ impl Shape {
     /// so the handles are not glued to the line itself.
     pub fn bounds(&self) -> Rect {
         self.raw_bounds().expand(self.line_width * 0.5 + 2.0)
+    }
+
+    /// The exact axis-aligned box around the outline, in page coordinates.
+    /// Selection and scaling use this box so its anchor corners are real
+    /// corners of the item.
+    pub fn outline_bounds(&self) -> Rect {
+        self.raw_bounds()
     }
 
     /// The size of the shape itself, without the padding. Used to ignore a
@@ -303,98 +310,22 @@ impl Shape {
         }
     }
 
-    /// Stretch around `anchor`. `sx` and `sy` are the stretch factors: 1.0
-    /// leaves that axis alone, 0.5 halves it, 2.0 doubles it.
-    /// This scales in world coordinates.
+    /// Scale on the page's axes around `anchor`.
+    ///
+    /// Every point follows `p' = A + diag(sx, sy) * (p - A)`.  For an ellipse
+    /// the two axis vectors are transformed by the same linear map, so a
+    /// non-uniform scale of a rotated ellipse becomes a sheared ellipse.
     pub fn scale(&mut self, anchor: Pos2, sx: f32, sy: f32) {
-        let map = |point: Pos2| {
-            pos2(
-                anchor.x + (point.x - anchor.x) * sx,
-                anchor.y + (point.y - anchor.y) * sy,
-            )
-        };
-
         match &mut self.body {
             Body::Points(points) => {
                 for point in points {
-                    *point = map(*point);
+                    *point = transform::scale_point(*point, anchor, sx, sy);
                 }
             }
             Body::Ellipse { center, u, v } => {
-                *center = map(*center);
-                // For ellipses, u and v are axis vectors.
-                // Scale their LENGTHS by sx, sy, not their components.
-                // This preserves the angle between axes for rotated ellipses.
-                let u_len = u.length();
-                let v_len = v.length();
-                if u_len > 0.0 {
-                    *u = u.normalized() * (u_len * sx);
-                }
-                if v_len > 0.0 {
-                    *v = v.normalized() * (v_len * sy);
-                }
-            }
-        }
-    }
-
-    /// Scale in the shape's local (rotated) coordinate frame.
-    /// This preserves the rotation and scales around the anchor as if the shape were not rotated.
-    pub fn scale_local(&mut self, anchor: Pos2, sx: f32, sy: f32) {
-        let center = self.center();
-        // Get the shape's rotation by computing the angle of one of its axes
-        let rotation = match &self.body {
-            Body::Ellipse { u, .. } => u.angle(), // u is the horizontal axis
-            Body::Points(points) if !points.is_empty() => {
-                // For rectangles, use the angle of the first edge
-                if points.len() >= 2 {
-                    (points[1] - points[0]).angle()
-                } else {
-                    0.0
-                }
-            }
-            _ => 0.0,
-        };
-        
-        if rotation.abs() < 1e-6 {
-            self.scale(anchor, sx, sy);
-            return;
-        }
-        
-        let (sin, cos) = rotation.sin_cos();
-        // Anchor in local space (relative to center): rotate (anchor - center) by -rotation
-        let dx = anchor.x - center.x;
-        let dy = anchor.y - center.y;
-        let local_anchor = Pos2::new(
-            dx * cos + dy * sin,
-            -dx * sin + dy * cos,
-        );
-        
-        match &mut self.body {
-            Body::Points(points) => {
-                for point in points {
-                    // World to local: rotate (point - center) by -rotation
-                    let dx = point.x - center.x;
-                    let dy = point.y - center.y;
-                    let local = Pos2::new(
-                        dx * cos + dy * sin,
-                        -dx * sin + dy * cos,
-                    );
-                    // Scale in local space (all coordinates relative to center)
-                    let scaled_local = Pos2::new(
-                        local_anchor.x + (local.x - local_anchor.x) * sx,
-                        local_anchor.y + (local.y - local_anchor.y) * sy,
-                    );
-                    // Local to world: rotate by +rotation
-                    *point = Pos2::new(
-                        center.x + scaled_local.x * cos - scaled_local.y * sin,
-                        center.y + scaled_local.x * sin + scaled_local.y * cos,
-                    );
-                }
-            }
-            Body::Ellipse { center: _, u, v } => {
-                // For ellipses, scale the axis vectors in local space
-                *u = *u * sx;
-                *v = *v * sy;
+                *center = transform::scale_point(*center, anchor, sx, sy);
+                *u = Vec2::new(u.x * sx, u.y * sy);
+                *v = Vec2::new(v.x * sx, v.y * sy);
             }
         }
     }
@@ -448,24 +379,17 @@ impl Shape {
 
     /// Turn every point around `pivot` by `radians`.
     pub fn rotate(&mut self, pivot: Pos2, radians: f32) {
-        let (sin, cos) = radians.sin_cos();
-
-        let map = |point: Pos2| {
-            let d = point - pivot;
-            pivot + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos)
-        };
-
         match &mut self.body {
             Body::Points(points) => {
                 for point in points {
-                    *point = map(*point);
+                    *point = transform::rotate_point(*point, pivot, radians);
                 }
             }
             Body::Ellipse { center, u, v } => {
-                *center = map(*center);
+                *center = transform::rotate_point(*center, pivot, radians);
                 // Rotate the two axis vectors without moving them.
-                *u = Vec2::new(u.x * cos - u.y * sin, u.x * sin + u.y * cos);
-                *v = Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos);
+                *u = transform::rotate_vec(*u, radians);
+                *v = transform::rotate_vec(*v, radians);
             }
         }
     }

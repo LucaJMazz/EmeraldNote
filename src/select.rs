@@ -5,7 +5,7 @@
 //! the stroke's page-space rectangle to a screen rectangle before calling in.
 
 use eframe::egui::{
-    Color32, CursorIcon, Painter, Pos2, Rect, Stroke as LineStroke, StrokeKind, Vec2,
+    Color32, CursorIcon, Modifiers, Painter, Pos2, Rect, Stroke as LineStroke, StrokeKind, Vec2,
 };
 
 /// Side length of a resize handle, in screen points.
@@ -22,7 +22,7 @@ const HANDLE_FILL: Color32 = Color32::from_rgb(235, 245, 255);
 const HANDLE_EDGE: Color32 = Color32::from_rgb(25, 40, 55);
 
 /// The eight squares around a selection, corners first.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handle {
     TopLeft,
     Top,
@@ -107,6 +107,58 @@ impl Handle {
             Handle::Top | Handle::Bottom => CursorIcon::ResizeVertical,
         }
     }
+}
+
+/// Work out the page-axis scale for a resize drag.
+///
+/// The box is always the axis-aligned selection box in page coordinates.
+/// `A` is the opposite corner/side, or the box centre while Alt is held.
+///
+/// * Side handles change only their own page axis (the other factor is 1).
+/// * A corner without Shift keeps proportions: the larger absolute factor is
+///   used for both axes, keeping that factor's sign.
+/// * Shift gives independent `sx`/`sy`; Shift+Alt scales independently from
+///   the centre.
+///
+/// Factors are allowed to pass through zero and become negative so the item
+/// flips instead of jumping.  Extreme values are clamped to avoid overflow.
+pub fn resize_factors(
+    rect: Rect,
+    handle: Handle,
+    pointer: Pos2,
+    modifiers: &Modifiers,
+) -> (Pos2, f32, f32) {
+    let anchor = if modifiers.alt {
+        rect.center()
+    } else {
+        handle.anchor(rect)
+    };
+    let moving = handle.position(rect);
+    let (scales_x, scales_y) = handle.scales();
+
+    let dx = moving.x - anchor.x;
+    let dy = moving.y - anchor.y;
+
+    let mut sx = if scales_x && dx.abs() > 1e-4 {
+        ((pointer.x - anchor.x) / dx).clamp(-20.0, 20.0)
+    } else {
+        1.0
+    };
+    let mut sy = if scales_y && dy.abs() > 1e-4 {
+        ((pointer.y - anchor.y) / dy).clamp(-20.0, 20.0)
+    } else {
+        1.0
+    };
+
+    // A corner without Shift keeps the item's proportions.  Use one signed
+    // factor for both axes: the one with the larger magnitude.
+    if scales_x && scales_y && !modifiers.shift {
+        let s = if sx.abs() >= sy.abs() { sx } else { sy };
+        sx = s;
+        sy = s;
+    }
+
+    (anchor, sx, sy)
 }
 
 /// A small square around every handle position.

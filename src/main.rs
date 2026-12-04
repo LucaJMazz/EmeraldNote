@@ -24,6 +24,7 @@ pub mod sidebar;
 pub mod storage;
 pub mod text;
 pub mod theme;
+pub mod transform;
 
 use app::EmeraldNote;
 use fonts::load_fonts;

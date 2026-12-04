@@ -1,123 +1,83 @@
+//! Basic geometry tests for images and the shared page-axis transform.
+//!
+//! The full handle/modifier matrix lives in `page_scale_tests.rs`.
+
+use eframe::egui::{Modifiers, Pos2};
 use emerald_note::image_item::Image;
+use emerald_note::select::{self, Handle};
 use emerald_note::shape::{Shape, ShapeKind};
 use emerald_note::settings::Settings;
-use eframe::egui::{Pos2, Vec2};
 
 #[test]
-fn image_visual_center_matches_bounds_when_unrotated() {
+fn image_center_is_the_unrotated_box_center() {
     let img = Image::new(
         "test.png".to_string(),
         Pos2::new(10.0, 20.0),
         100.0,
         50.0,
     );
-    // Unrotated: visual center should equal bounds center
-    let bounds_center = img.bounds().center();
-    let visual_center = img.visual_center();
-    assert!((visual_center.x - bounds_center.x).abs() < 1e-6);
-    assert!((visual_center.y - bounds_center.y).abs() < 1e-6);
+    assert!((img.center().x - 60.0).abs() < 1e-6);
+    assert!((img.center().y - 45.0).abs() < 1e-6);
 }
 
 #[test]
-fn image_visual_center_changes_with_rotation() {
+fn image_rotates_around_its_center_like_a_shape() {
     let mut img = Image::new(
         "test.png".to_string(),
         Pos2::new(0.0, 0.0),
         100.0,
         50.0,
     );
-    img.rotation = std::f32::consts::FRAC_PI_2; // 90 degrees
-    // Visual center should be at the original center (50, 25) rotated by 90 degrees around the visual center
-    // The visual center is the center of the rotated image
-    let visual_center = img.visual_center();
-    // For an image at (0,0) with size 100x50 rotated 90 degrees around its center:
-    // The center stays at the same world position (50, 25) relative to pos (0,0) rotated...
-    // Actually pos is the top-left of unrotated. After 90° rotation, pos moves.
-    // The visual center should be the unrotated center rotated by 90° around the pivot used during rotation.
-    // Since we only changed rotation without going through rotate(), the visual center calculation
-    // uses the current pos and rotation.
-    // pos=(0,0), width=100, height=50, rotation=90°
-    // local_center = (50, 25)
-    // rotated 90°: (-25, 50)
-    // visual_center = pos + rotated = (0,0) + (-25, 50) = (-25, 50)
-    // cos(π/2) is not exactly 0 in floating point, so use a slightly larger tolerance
-    assert!((visual_center.x - (-25.0)).abs() < 1e-5);
-    assert!((visual_center.y - 50.0).abs() < 1e-5);
-}
-
-#[test]
-fn image_rotated_bounds_correct_for_90_degrees() {
-    let mut img = Image::new(
-        "test.png".to_string(),
-        Pos2::new(0.0, 0.0),
-        100.0,
-        50.0,
-    );
-    img.rotation = std::f32::consts::FRAC_PI_2; // 90 degrees
-    let corners = img.rotated_bounds();
-    // Visual center = (-25, 50)
-    // Original corners: (0,0), (100,0), (100,50), (0,50)
-    // Rotated 90° around visual center (-25, 50):
-    // (0,0): v=(25,-50) -> v'=(50,25) -> (25, 75)
-    // (100,0): v=(125,-50) -> v'=(50,125) -> (25, 175)
-    // (100,50): v=(125,0) -> v'=(0,125) -> (-25, 175)
-    // (0,50): v=(25,0) -> v'=(0,25) -> (-25, 75)
-    let expected = [
-        Pos2::new(25.0, 75.0),
-        Pos2::new(25.0, 175.0),
-        Pos2::new(-25.0, 175.0),
-        Pos2::new(-25.0, 75.0),
-    ];
-    for (actual, exp) in corners.iter().zip(expected.iter()) {
-        assert!((actual.x - exp.x).abs() < 1e-5, "x: {} vs {}", actual.x, exp.x);
-        assert!((actual.y - exp.y).abs() < 1e-5, "y: {} vs {}", actual.y, exp.y);
-    }
-}
-
-#[test]
-fn image_aabb_encloses_rotated_bounds() {
-    let mut img = Image::new(
-        "test.png".to_string(),
-        Pos2::new(0.0, 0.0),
-        100.0,
-        50.0,
-    );
-    img.rotation = std::f32::consts::FRAC_PI_2; // 90 degrees
+    let center = img.center();
+    img.rotate(center, std::f32::consts::FRAC_PI_2);
+    // A rotation about the centre must not move the centre.
+    assert!((img.center().x - center.x).abs() < 1e-4);
+    assert!((img.center().y - center.y).abs() < 1e-4);
+    // 90 degrees turns the 100x50 box into a 50x100 axis-aligned box.
     let aabb = img.aabb();
-    let corners = img.rotated_bounds();
-    for corner in corners {
-        assert!(aabb.contains(corner), "corner {:?} not in aabb {:?}", corner, aabb);
-    }
+    assert!((aabb.width() - 50.0).abs() < 1e-4, "width {}", aabb.width());
+    assert!((aabb.height() - 100.0).abs() < 1e-4, "height {}", aabb.height());
 }
 
 #[test]
-fn image_scale_local_preserves_rotation() {
+fn image_aabb_encloses_all_corners() {
     let mut img = Image::new(
         "test.png".to_string(),
         Pos2::new(0.0, 0.0),
         100.0,
         50.0,
     );
-    img.rotation = std::f32::consts::FRAC_PI_2; // 90 degrees
-    let rotation_before = img.rotation;
-    let visual_center_before = img.visual_center();
-    
-    // Scale by 2x in local frame around visual center
-    img.scale_local(img.visual_center(), 2.0, 2.0);
-    
-    assert!((img.rotation - rotation_before).abs() < 1e-6, "rotation changed");
-    assert!((img.width - 200.0).abs() < 1e-6, "width not doubled");
-    assert!((img.height - 100.0).abs() < 1e-6, "height not doubled");
-    // Visual center should stay the same when scaling around it
-    let visual_center_after = img.visual_center();
-    // Use relaxed tolerance for f32 floating-point error in trig computations
-    assert!((visual_center_after.x - visual_center_before.x).abs() < 1e-4);
-    assert!((visual_center_after.y - visual_center_before.y).abs() < 1e-4);
+    img.rotation = 37.0_f32.to_radians();
+    let aabb = img.aabb();
+    for corner in img.corners() {
+        assert!(aabb.contains(corner), "corner {corner:?} not in {aabb:?}");
+    }
 }
 
 #[test]
-fn shape_scale_local_preserves_rotation() {
-    // Create a rectangle
+fn image_without_transform_is_a_plain_rectangle() {
+    let img = Image::new(
+        "test.png".to_string(),
+        Pos2::new(10.0, 20.0),
+        100.0,
+        50.0,
+    );
+    let corners = img.corners();
+    let expected = [
+        Pos2::new(10.0, 20.0),
+        Pos2::new(110.0, 20.0),
+        Pos2::new(110.0, 70.0),
+        Pos2::new(10.0, 70.0),
+    ];
+    for (got, want) in corners.iter().zip(expected.iter()) {
+        assert!((got.x - want.x).abs() < 1e-6);
+        assert!((got.y - want.y).abs() < 1e-6);
+    }
+    assert!(img.transform.is_none());
+}
+
+#[test]
+fn uniform_page_scale_of_a_rotated_shape_keeps_its_angle() {
     let mut shape = Shape::from_drag(
         ShapeKind::Rectangle,
         Pos2::new(0.0, 0.0),
@@ -125,25 +85,96 @@ fn shape_scale_local_preserves_rotation() {
         eframe::egui::Color32::WHITE,
         2.0,
     );
-    // Rotate 45 degrees around center
     let center = shape.center();
-    shape.rotate(center, std::f32::consts::FRAC_PI_4);
-    
-    // Store original dimensions
-    let bounds_before = shape.bounds();
-    let width_before = bounds_before.width();
-    let height_before = bounds_before.height();
-    
-    // Scale by 2x in local frame around center
-    shape.scale_local(center, 2.0, 2.0);
-    
-    let bounds_after = shape.bounds();
-    let width_after = bounds_after.width();
-    let height_after = bounds_after.height();
-    
-    // Dimensions should roughly double (allowing for rotation effects)
-    assert!(width_after > width_before * 1.9);
-    assert!(height_after > height_before * 1.9);
+    shape.rotate(center, 37.0_f32.to_radians());
+    let angle_before = shape.rotation();
+
+    let bounds = shape.outline_bounds();
+    let grab = Handle::BottomRight.position(bounds);
+    let anchor = Handle::BottomRight.anchor(bounds);
+    let pointer = anchor + (grab - anchor) * 1.7;
+    let (a, sx, sy) =
+        select::resize_factors(bounds, Handle::BottomRight, pointer, &Modifiers::NONE);
+    shape.scale(a, sx, sy);
+
+    assert!((shape.rotation() - angle_before).abs() < 1e-4);
+}
+
+#[test]
+fn non_uniform_scale_of_a_rotated_image_stores_a_transform() {
+    let mut img = Image::new(
+        "test.png".to_string(),
+        Pos2::new(100.0, 80.0),
+        160.0,
+        90.0,
+    );
+    let center = img.center();
+    img.rotate(center, 30.0_f32.to_radians());
+
+    let bounds = img.aabb();
+    let anchor = Handle::BottomRight.anchor(bounds);
+    img.scale(anchor, 1.3, 0.7);
+    assert!(img.transform.is_some());
+
+    // The four corners must still be an exact parallelogram.
+    let c = img.corners();
+    let u = (c[1] - c[0]) * 0.5;
+    let v = (c[3] - c[0]) * 0.5;
+    assert!(((c[2] - c[0]) - (u + v) * 2.0).length() < 1e-4);
+}
+
+#[test]
+fn sheared_image_transform_survives_save_and_load() {
+    let mut img = Image::new(
+        "test.png".to_string(),
+        Pos2::new(100.0, 80.0),
+        160.0,
+        90.0,
+    );
+    let center = img.center();
+    img.rotate(center, 30.0_f32.to_radians());
+    let anchor = Handle::Right.anchor(img.aabb());
+    img.scale(anchor, 1.4, 1.0);
+    assert!(img.transform.is_some());
+
+    let before = img.corners();
+    let json = serde_json::to_string(&img).expect("image should serialise");
+    assert!(json.contains("transform"), "new field missing from {json}");
+    let loaded: Image = serde_json::from_str(&json).expect("image should load");
+    let after = loaded.corners();
+
+    for (a, b) in before.iter().zip(after.iter()) {
+        assert!((a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn sheared_image_hit_testing_uses_the_transformed_outline() {
+    let mut img = Image::new(
+        "test.png".to_string(),
+        Pos2::new(100.0, 80.0),
+        160.0,
+        90.0,
+    );
+    let center = img.center();
+    img.rotate(center, 30.0_f32.to_radians());
+    let anchor = Handle::Right.anchor(img.aabb());
+    img.scale(anchor, 1.4, 1.0);
+    assert!(img.transform.is_some());
+
+    let expected_uv = [
+        Pos2::new(0.0, 0.0),
+        Pos2::new(1.0, 0.0),
+        Pos2::new(1.0, 1.0),
+        Pos2::new(0.0, 1.0),
+    ];
+    for (corner, want) in img.corners().iter().zip(expected_uv.iter()) {
+        let uv = img.uv_at(*corner).expect("corner should be inside the outline");
+        assert!((uv.x - want.x).abs() < 1e-4 && (uv.y - want.y).abs() < 1e-4);
+    }
+
+    assert!(img.hit(img.center(), 0.0));
+    assert!(!img.hit(img.center() + eframe::egui::Vec2::new(500.0, 0.0), 0.0));
 }
 
 #[test]

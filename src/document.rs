@@ -33,8 +33,8 @@ impl Item {
         match self {
             Item::Stroke(stroke) => stroke.bounds(),
             Item::Text(text) => text.bounds(ctx),
-            Item::Shape(shape) => shape.bounds(),
-            Item::Image(image) => image.bounds(),
+            Item::Shape(shape) => shape.outline_bounds(),
+            Item::Image(image) => image.aabb(),
         }
     }
 
@@ -82,7 +82,20 @@ impl Document {
     /// Create a Document from a serializable form.
     pub fn from_serializable(s: SerializableDocument) -> Self {
         Self {
-            items: s.items.into_iter().map(Arc::new).collect(),
+            items: s
+                .items
+                .into_iter()
+                .map(|mut item| {
+                    // Old pages rotated images around their top-left corner.
+                    // Convert those rotated images to the explicit transform
+                    // so they keep their saved appearance under the new,
+                    // centre-based model.
+                    if let Item::Image(image) = &mut item {
+                        image.migrate_legacy_rotation();
+                    }
+                    Arc::new(item)
+                })
+                .collect(),
         }
     }
 }

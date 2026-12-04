@@ -1,8 +1,13 @@
 //! Images: pasted or dragged onto the page.
 //!
 //! An image is stored as a file path (relative to the page's assets folder) plus
-//! its position, size, and rotation on the page. The actual image data lives in
-//! the assets folder on disk.
+//! its geometry on the page.  The geometry is a centre and two half-axis
+//! vectors (a 2x2 matrix).  That can represent the parallelogram produced when
+//! a rotated image is scaled non-uniformly on the page's axes.
+//!
+//! Older notes only have `pos`, `width`, `height` and `rotation`.  When the
+//! optional `transform` field is missing, those fields describe an ordinary
+//! rotated rectangle and are used exactly as before.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -14,6 +19,28 @@ use uuid::Uuid;
 
 use crate::canvas::Camera;
 use crate::serde_helpers::{deserialize_pos2, serialize_pos2};
+use crate::transform;
+
+/// A general image transform: a centre and a 2x2 matrix.
+///
+/// `matrix` is stored as two column vectors `[u, v]`.  A point at local
+/// coordinates `(x, y)` in `[-1, 1]` maps to:
+///
+/// ```text
+/// world = centre + u * x + v * y
+/// ```
+///
+/// For an ordinary unrotated image, `u = (width/2, 0)` and
+/// `v = (0, height/2)`.  This field is only saved when the image has been
+/// sheared (a non-uniform scale of a rotated image); simple rectangles keep
+/// using the old `pos`/`width`/`height`/`rotation` fields.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImageTransform {
+    pub center: [f32; 2],
+    /// Column-major: `matrix[0]` is the local x half-axis, `matrix[1]` the y
+    /// half-axis.
+    pub matrix: [[f32; 2]; 2],
+}
 
 /// An image on the page.
 #[derive(Clone, Serialize, Deserialize)]
@@ -32,6 +59,10 @@ pub struct Image {
     pub height: f32,
     /// Rotation in radians around the visual center.
     pub rotation: f32,
+    /// General 2x2 transform.  Missing in old notes; `None` means the image is
+    /// an ordinary rotated rectangle described by `pos`/`width`/`height`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<ImageTransform>,
     /// Unique identifier for this image.
     #[serde(default = "uuid::Uuid::new_v4")]
     pub id: uuid::Uuid,
@@ -49,144 +80,208 @@ impl Image {
             width: original_width * scale,
             height: original_height * scale,
             rotation: 0.0,
+            transform: None,
             id: Uuid::new_v4(),
         }
     }
 
-    /// The bounding rectangle in page coordinates (unrotated).
-    /// This is the rectangle before rotation is applied.
-    pub fn bounds(&self) -> Rect {
-        Rect::from_min_size(self.pos, Vec2::new(self.width, self.height))
-    }
-
-    /// The visual center of the image in world coordinates, accounting for rotation.
-    /// This is the point around which the image visually rotates.
-    pub fn visual_center(&self) -> Pos2 {
-        if self.rotation.abs() < 1e-6 {
-            return self.bounds().center();
-        }
-        let local_center = Vec2::new(self.width * 0.5, self.height * 0.5);
-        let (sin, cos) = self.rotation.sin_cos();
-        let rotated = Vec2::new(local_center.x * cos - local_center.y * sin, local_center.x * sin + local_center.y * cos);
-        self.pos + rotated
-    }
-
-    /// Center of the unrotated bounds (for backward compatibility).
+    /// The image's true centre in page coordinates.
     pub fn center(&self) -> Pos2 {
-        self.bounds().center()
-    }
-
-    /// The rotated bounding rectangle in page coordinates.
-    /// Returns the four corners of the rotated image.
-    pub fn rotated_bounds(&self) -> [Pos2; 4] {
-        let rect = self.bounds();
-        let center = self.visual_center();
-        let corners = [
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom(),
-            rect.left_bottom(),
-        ];
-        let (sin, cos) = self.rotation.sin_cos();
-        corners.map(|corner| {
-            let v = corner - center;
-            center + Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
-        })
-    }
-
-    /// Axis-aligned bounding box of the rotated image.
-    /// Useful for hit-testing and culling.
-    pub fn aabb(&self) -> Rect {
-        if self.rotation.abs() < 1e-6 {
-            return self.bounds();
+        if let Some(t) = self.transform {
+            Pos2::new(t.center[0], t.center[1])
+        } else {
+            self.pos + Vec2::new(self.width * 0.5, self.height * 0.5)
         }
-        let corners = self.rotated_bounds();
-        Rect::from_points(&corners)
+    }
+
+    /// The two half-axis vectors from the centre to the middle of the right
+    /// and bottom edges.  Together they are the 2x2 transform matrix.
+    pub fn axes(&self) -> (Vec2, Vec2) {
+        if let Some(t) = self.transform {
+            (
+                Vec2::new(t.matrix[0][0], t.matrix[0][1]),
+                Vec2::new(t.matrix[1][0], t.matrix[1][1]),
+            )
+        } else {
+            let (sin, cos) = self.rotation.sin_cos();
+            (
+                Vec2::new(cos * self.width * 0.5, sin * self.width * 0.5),
+                Vec2::new(-sin * self.height * 0.5, cos * self.height * 0.5),
+            )
+        }
+    }
+
+    /// The four corners in `[top-left, top-right, bottom-right, bottom-left]`
+    /// order.  For a sheared image this is a parallelogram.
+    pub fn corners(&self) -> [Pos2; 4] {
+        let center = self.center();
+        let (u, v) = self.axes();
+        [
+            center - u - v,
+            center + u - v,
+            center + u + v,
+            center - u + v,
+        ]
+    }
+
+    /// Axis-aligned bounding box of the transformed outline.
+    pub fn aabb(&self) -> Rect {
+        Rect::from_points(&self.corners())
+    }
+
+    /// The item's page-space bounds.  Selection boxes use this axis-aligned box.
+    pub fn bounds(&self) -> Rect {
+        self.aabb()
     }
 
     /// Is `world` close enough to count as touching this image?
     pub fn hit(&self, world: Pos2, tolerance: f32) -> bool {
-        // For rotated images, check distance to rotated rectangle.
-        if self.rotation.abs() < 1e-4 {
-            self.bounds().expand(tolerance).contains(world)
-        } else {
-            // Simple approach: check if point is inside rotated rectangle.
-            // We inverse-rotate the point and check against unrotated bounds.
-            let center = self.bounds().center();
-            let v = world - center;
-            let (sin, cos) = (-self.rotation).sin_cos();
-            let local = center + Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos);
-            self.bounds().expand(tolerance).contains(local)
+        let (u, v) = self.axes();
+        let det = u.x * v.y - u.y * v.x;
+        if det.abs() < 1e-6 {
+            return world.distance(self.center()) <= tolerance;
         }
+
+        let d = world - self.center();
+        let a = (d.x * v.y - d.y * v.x) / det;
+        let b = (u.x * d.y - u.y * d.x) / det;
+
+        let pad_u = tolerance / u.length().max(1e-6);
+        let pad_v = tolerance / v.length().max(1e-6);
+        a >= -1.0 - pad_u && a <= 1.0 + pad_u && b >= -1.0 - pad_v && b <= 1.0 + pad_v
+    }
+
+    /// Convert a page point to normalised image coordinates in `[0, 1]`.
+    /// Returns `None` when the point is outside the transformed outline.
+    pub fn uv_at(&self, world: Pos2) -> Option<Vec2> {
+        let (u, v) = self.axes();
+        let det = u.x * v.y - u.y * v.x;
+        if det.abs() < 1e-6 {
+            return None;
+        }
+        let d = world - self.center();
+        let a = (d.x * v.y - d.y * v.x) / det;
+        let b = (u.x * d.y - u.y * d.x) / det;
+
+        // Corners can solve to a hair outside `[-1, 1]` because of f32
+        // rounding.  Accept that tiny slack, then clamp to the texture edge.
+        const EDGE_SLACK: f32 = 1e-5;
+        if !(-1.0 - EDGE_SLACK..=1.0 + EDGE_SLACK).contains(&a)
+            || !(-1.0 - EDGE_SLACK..=1.0 + EDGE_SLACK).contains(&b)
+        {
+            return None;
+        }
+        Some(Vec2::new(
+            ((a + 1.0) * 0.5).clamp(0.0, 1.0),
+            ((b + 1.0) * 0.5).clamp(0.0, 1.0),
+        ))
     }
 
     /// Move the image.
     pub fn translate(&mut self, delta: Vec2) {
-        self.pos += delta;
+        let center = self.center() + delta;
+        let (u, v) = self.axes();
+        self.set_geometry(center, u, v);
     }
 
-    /// Scale around anchor in world coordinates.
-    /// For rotated images, this scales in world space, not local space.
-    /// Use `scale_local` for scaling in the image's local (rotated) frame.
+    /// Scale on the page's axes around `anchor`.
+    ///
+    /// This is the same rule as `Shape::scale`: every corner and the centre
+    /// follow `p' = A + diag(sx, sy) * (p - A)`.  A uniform scale keeps the
+    /// image a rotated rectangle; a non-uniform scale of a rotated image is
+    /// stored as a general (sheared) transform.
     pub fn scale(&mut self, anchor: Pos2, sx: f32, sy: f32) {
-        self.pos = Pos2::new(
-            anchor.x + (self.pos.x - anchor.x) * sx,
-            anchor.y + (self.pos.y - anchor.y) * sy,
-        );
-        self.width *= sx;
-        self.height *= sy;
+        let center = transform::scale_point(self.center(), anchor, sx, sy);
+        let (u, v) = self.axes();
+        // Apply the page diagonal to each axis vector component by component.
+        let u = Vec2::new(u.x * sx, u.y * sy);
+        let v = Vec2::new(v.x * sx, v.y * sy);
+        self.set_geometry(center, u, v);
     }
 
-    /// Scale in the image's local (rotated) coordinate frame.
-    /// This preserves the rotation and scales around the anchor as if the image were not rotated.
-    pub fn scale_local(&mut self, anchor: Pos2, sx: f32, sy: f32) {
-        if self.rotation.abs() < 1e-6 {
-            self.scale(anchor, sx, sy);
+    /// Rotate around `pivot` (the item's centre when rotating from the knob).
+    /// The rotation is applied on top of the current 2x2 transform.
+    pub fn rotate(&mut self, pivot: Pos2, radians: f32) {
+        let center = transform::rotate_point(self.center(), pivot, radians);
+        let (u, v) = self.axes();
+        let u = transform::rotate_vec(u, radians);
+        let v = transform::rotate_vec(v, radians);
+        self.set_geometry(center, u, v);
+    }
+
+    /// Adjust an image loaded from an old page so it looks exactly the same as
+    /// it did before this version.
+    ///
+    /// The old renderer rotated the saved rectangle around
+    /// `pos + R * (width/2, height/2)` (its "visual centre"), which is not the
+    /// centre of the box.  The new model rotates around the box centre, so a
+    /// rotated old image would jump on load.  For those images, store the old
+    /// outline as an explicit transform instead; they keep their appearance
+    /// and later rotations use the normal centre pivot.
+    ///
+    /// Unrotated images need nothing: both models describe the same rectangle.
+    pub fn migrate_legacy_rotation(&mut self) {
+        if self.transform.is_some() || self.rotation.abs() < 1e-6 {
             return;
         }
-        let center = self.visual_center();
+
         let (sin, cos) = self.rotation.sin_cos();
-        // Anchor in local space (relative to center): rotate (anchor - center) by -rotation
-        let dx = anchor.x - center.x;
-        let dy = anchor.y - center.y;
-        let local_anchor = Pos2::new(
-            dx * cos + dy * sin,
-            -dx * sin + dy * cos,
-        );
-        // Image's local origin (pos) in local space (relative to center)
-        let dx = self.pos.x - center.x;
-        let dy = self.pos.y - center.y;
-        let local_pos = Pos2::new(
-            dx * cos + dy * sin,
-            -dx * sin + dy * cos,
-        );
-        // Scale in local space: new_local_pos = local_anchor + (local_pos - local_anchor) * s
-        let new_local_pos = Pos2::new(
-            local_anchor.x + (local_pos.x - local_anchor.x) * sx,
-            local_anchor.y + (local_pos.y - local_anchor.y) * sy,
-        );
-        let new_width = self.width * sx;
-        let new_height = self.height * sy;
-        // Local to world: rotate by +rotation
-        self.pos = Pos2::new(
-            center.x + new_local_pos.x * cos - new_local_pos.y * sin,
-            center.y + new_local_pos.x * sin + new_local_pos.y * cos,
-        );
-        self.width = new_width;
-        self.height = new_height;
+        let half = Vec2::new(self.width * 0.5, self.height * 0.5);
+
+        // The old corners are `pos + R * (corner - pos)`.
+        let u = Vec2::new(half.x * cos, half.x * sin);
+        let v = Vec2::new(-half.y * sin, half.y * cos);
+        let center = self.pos + u + v;
+
+        self.transform = Some(ImageTransform {
+            center: [center.x, center.y],
+            matrix: [[u.x, u.y], [v.x, v.y]],
+        });
     }
 
-    /// Rotate around pivot.
-    pub fn rotate(&mut self, pivot: Pos2, radians: f32) {
-        let v = self.pos - pivot;
-        let (sin, cos) = radians.sin_cos();
-        self.pos = pivot + Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos);
-        self.rotation += radians;
-        // Normalize rotation to [-pi, pi]
-        if self.rotation > std::f32::consts::PI {
-            self.rotation -= std::f32::consts::TAU;
-        } else if self.rotation < -std::f32::consts::PI {
-            self.rotation += std::f32::consts::TAU;
+    /// Store a centre and two half-axis vectors, collapsing back to the old
+    /// `pos`/`width`/`height`/`rotation` fields whenever possible.
+    fn set_geometry(&mut self, center: Pos2, u: Vec2, v: Vec2) {
+        let u_len = u.length();
+        let v_len = v.length();
+        let rotation = if u_len > 1e-6 {
+            u.angle()
+        } else {
+            self.rotation
+        };
+        let (sin, cos) = rotation.sin_cos();
+
+        // Try the legacy representation: a rotated rectangle whose v axis is
+        // exactly +90 degrees from u.  If it reproduces both axes (to f32
+        // rounding), use the old fields.  Any real shear, including a very
+        // small one from a side handle on a rotated image, keeps the general
+        // matrix instead of being rounded away.
+        let legacy_u = Vec2::new(cos * u_len, sin * u_len);
+        let legacy_v = Vec2::new(-sin * v_len, cos * v_len);
+        let error = (legacy_u - u).length().max((legacy_v - v).length());
+        let tolerance = 1e-6 * u_len.max(v_len).max(1.0);
+        if error <= tolerance {
+            let width = 2.0 * u_len;
+            let height = 2.0 * v_len;
+            self.pos = center - Vec2::new(width * 0.5, height * 0.5);
+            self.width = width;
+            self.height = height;
+            self.rotation = transform::normalize_angle(rotation);
+            self.transform = None;
+        } else {
+            let width = 2.0 * u_len;
+            let height = 2.0 * v_len;
+            self.transform = Some(ImageTransform {
+                center: [center.x, center.y],
+                matrix: [[u.x, u.y], [v.x, v.y]],
+            });
+            // Keep the legacy fields sensible for older readers/tools.
+            self.pos = center - Vec2::new(width * 0.5, height * 0.5);
+            self.width = width;
+            self.height = height;
+            if u_len > 1e-6 {
+                self.rotation = transform::normalize_angle(u.angle());
+            }
         }
     }
 
@@ -204,108 +299,88 @@ impl Image {
         notes_root: &Path,
         texture_cache: &mut HashMap<String, TextureHandle>,
     ) {
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-
-        // Already loaded: draw it and keep the handle alive in the cache.
-        if let Some(texture) = texture_cache.get(&self.path) {
-            if self.rotation.abs() < 1e-6 {
-                let screen_pos = camera.world_to_screen(self.pos, viewport);
-                let screen_size = Vec2::new(self.width * camera.zoom, self.height * camera.zoom);
-                let screen_rect = Rect::from_min_size(screen_pos, screen_size);
-                painter.image(texture.id(), screen_rect, uv, Color32::WHITE);
-            } else {
-                // Draw rotated image using a mesh with four corners
-                let corners = self.rotated_bounds();
-                let screen_corners: [Pos2; 4] = corners.map(|c| camera.world_to_screen(c, viewport));
-                let mesh = epaint::Mesh {
-                    texture_id: texture.id(),
-                    vertices: [
-                        epaint::Vertex { pos: screen_corners[0], uv: Pos2::new(0.0, 0.0), color: Color32::WHITE },
-                        epaint::Vertex { pos: screen_corners[1], uv: Pos2::new(1.0, 0.0), color: Color32::WHITE },
-                        epaint::Vertex { pos: screen_corners[2], uv: Pos2::new(1.0, 1.0), color: Color32::WHITE },
-                        epaint::Vertex { pos: screen_corners[3], uv: Pos2::new(0.0, 1.0), color: Color32::WHITE },
-                    ].into(),
-                    indices: vec![0, 1, 2, 0, 2, 3],
-                };
-                painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
-            }
-            return;
-        }
-
-        // Not cached yet: load from disk once.
-        let image_path = notes_root.join(&self.path);
-        let image = match image::ImageReader::open(&image_path) {
-            Ok(reader) => match reader.decode() {
-                Ok(img) => img,
+        if !texture_cache.contains_key(&self.path) {
+            let image_path = notes_root.join(&self.path);
+            let image = match image::ImageReader::open(&image_path) {
+                Ok(reader) => match reader.decode() {
+                    Ok(img) => img,
+                    Err(_) => {
+                        self.draw_placeholder(painter, camera, viewport);
+                        return;
+                    }
+                },
                 Err(_) => {
                     self.draw_placeholder(painter, camera, viewport);
                     return;
                 }
-            },
-            Err(_) => {
-                self.draw_placeholder(painter, camera, viewport);
-                return;
-            }
-        };
-
-        let rgba_image = image.to_rgba8();
-        let color_image = eframe::egui::ColorImage::from_rgba_unmultiplied(
-            [rgba_image.width() as usize, rgba_image.height() as usize],
-            rgba_image.as_flat_samples().as_slice(),
-        );
-
-        let texture = ctx.load_texture(
-            self.path.clone(),
-            color_image,
-            TextureOptions {
-                magnification: eframe::egui::TextureFilter::Linear,
-                minification: eframe::egui::TextureFilter::Linear,
-                wrap_mode: eframe::egui::TextureWrapMode::ClampToEdge,
-                mipmap_mode: Some(eframe::egui::TextureFilter::Linear),
-            },
-        );
-
-        // Draw the newly loaded texture
-        let screen_pos = camera.world_to_screen(self.pos, viewport);
-        let screen_size = Vec2::new(self.width * camera.zoom, self.height * camera.zoom);
-        let screen_rect = Rect::from_min_size(screen_pos, screen_size);
-        if self.rotation.abs() < 1e-6 {
-            painter.image(texture.id(), screen_rect, uv, Color32::WHITE);
-        } else {
-            let corners = self.rotated_bounds();
-            let screen_corners: [Pos2; 4] = corners.map(|c| camera.world_to_screen(c, viewport));
-            let mesh = epaint::Mesh {
-                texture_id: texture.id(),
-                vertices: [
-                    epaint::Vertex { pos: screen_corners[0], uv: Pos2::new(0.0, 0.0), color: Color32::WHITE },
-                    epaint::Vertex { pos: screen_corners[1], uv: Pos2::new(1.0, 0.0), color: Color32::WHITE },
-                    epaint::Vertex { pos: screen_corners[2], uv: Pos2::new(1.0, 1.0), color: Color32::WHITE },
-                    epaint::Vertex { pos: screen_corners[3], uv: Pos2::new(0.0, 1.0), color: Color32::WHITE },
-                ].into(),
-                indices: vec![0, 1, 2, 0, 2, 3],
             };
-            painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+
+            let rgba_image = image.to_rgba8();
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [rgba_image.width() as usize, rgba_image.height() as usize],
+                rgba_image.as_flat_samples().as_slice(),
+            );
+
+            let texture = ctx.load_texture(
+                self.path.clone(),
+                color_image,
+                TextureOptions {
+                    magnification: egui::TextureFilter::Linear,
+                    minification: egui::TextureFilter::Linear,
+                    wrap_mode: egui::TextureWrapMode::ClampToEdge,
+                    mipmap_mode: Some(egui::TextureFilter::Linear),
+                },
+            );
+            texture_cache.insert(self.path.clone(), texture);
         }
-        texture_cache.insert(self.path.clone(), texture);
+
+        let texture = texture_cache.get(&self.path).expect("texture was just cached");
+        let screen_corners: [Pos2; 4] = self
+            .corners()
+            .map(|corner| camera.world_to_screen(corner, viewport));
+
+        let mesh = epaint::Mesh {
+            texture_id: texture.id(),
+            vertices: [
+                epaint::Vertex {
+                    pos: screen_corners[0],
+                    uv: Pos2::new(0.0, 0.0),
+                    color: Color32::WHITE,
+                },
+                epaint::Vertex {
+                    pos: screen_corners[1],
+                    uv: Pos2::new(1.0, 0.0),
+                    color: Color32::WHITE,
+                },
+                epaint::Vertex {
+                    pos: screen_corners[2],
+                    uv: Pos2::new(1.0, 1.0),
+                    color: Color32::WHITE,
+                },
+                epaint::Vertex {
+                    pos: screen_corners[3],
+                    uv: Pos2::new(0.0, 1.0),
+                    color: Color32::WHITE,
+                },
+            ]
+            .into(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
     }
 
     /// Draw a placeholder when image fails to load.
     fn draw_placeholder(&self, painter: &Painter, camera: &Camera, viewport: Rect) {
-        let bounds = self.bounds();
-        let screen_min = camera.world_to_screen(bounds.min, viewport);
-        let screen_max = camera.world_to_screen(bounds.max, viewport);
-        let screen_rect = Rect::from_min_max(screen_min, screen_max);
-        painter.rect_filled(
-            screen_rect,
-            4.0,
+        let screen_corners: Vec<Pos2> = self
+            .corners()
+            .iter()
+            .map(|corner| camera.world_to_screen(*corner, viewport))
+            .collect();
+        painter.add(egui::Shape::convex_polygon(
+            screen_corners,
             Color32::from_rgba_unmultiplied(100, 100, 100, 180),
-        );
-        painter.rect_stroke(
-            screen_rect,
-            4.0,
-            eframe::egui::Stroke::new(2.0, Color32::from_gray(150)),
-            eframe::egui::StrokeKind::Middle,
-        );
+            egui::Stroke::new(2.0, Color32::from_gray(150)),
+        ));
     }
 }
 

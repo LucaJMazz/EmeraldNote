@@ -78,7 +78,10 @@ pub struct PageFile {
 }
 
 /// Current format version. Increment when changing the file format.
-const PAGE_VERSION: u32 = 1;
+///
+/// Version 2 adds the optional `transform` field to images.  It is absent for
+/// ordinary rotated rectangles, so version 1 pages still load unchanged.
+const PAGE_VERSION: u32 = 2;
 
 /// List all folders in the notes root.
 pub fn list_folders() -> Vec<FolderMeta> {
