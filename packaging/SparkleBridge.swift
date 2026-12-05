@@ -58,6 +58,13 @@ public func emerald_sparkle_start() {
         updaterController = controller
 
         controller.startUpdater()
+
+        // Also check once at launch so a fresh install notices updates
+        // promptly instead of waiting for the first scheduled interval. This is
+        // a background check; it never downloads or installs without consent.
+        if controller.updater.automaticallyChecksForUpdates {
+            controller.updater.checkForUpdatesInBackground()
+        }
     }
 
     if Thread.isMainThread {
