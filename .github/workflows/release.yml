@@ -24,6 +24,26 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
+      - name: Validate update feed visibility
+        shell: bash
+        env:
+          SU_FEED_URL: ${{ vars.SU_FEED_URL }}
+          SU_DOWNLOAD_URL_PREFIX: ${{ vars.SU_DOWNLOAD_URL_PREFIX }}
+        run: |
+          set -euo pipefail
+          FEED="${SU_FEED_URL:-https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml}"
+          DOWNLOAD_PREFIX="${SU_DOWNLOAD_URL_PREFIX:-https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}}"
+          if [ "${{ github.event.repository.private }}" = "true" ]; then
+            if [[ "$FEED" == "https://github.com/${GITHUB_REPOSITORY}/releases/"* ]] || \
+               [[ "$DOWNLOAD_PREFIX" == "https://github.com/${GITHUB_REPOSITORY}/releases/"* ]]; then
+              echo "::error::This repository is private. Sparkle clients cannot download GitHub release assets without authentication."
+              echo "::error::Make the repository public, or set SU_FEED_URL and SU_DOWNLOAD_URL_PREFIX to publicly reachable HTTPS locations."
+              exit 1
+            fi
+          fi
+          echo "Update feed: $FEED"
+          echo "Download prefix: $DOWNLOAD_PREFIX"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -92,6 +112,7 @@ jobs:
         shell: bash
         env:
           SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+          SU_FEED_URL: ${{ vars.SU_FEED_URL }}
         run: |
           set -euo pipefail
           IDENTITY="${SIGN_IDENTITY:--}"
@@ -140,6 +161,7 @@ jobs:
         shell: bash
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          SU_DOWNLOAD_URL_PREFIX: ${{ vars.SU_DOWNLOAD_URL_PREFIX }}
         run: |
           set -euo pipefail
           if [ -z "${SPARKLE_PRIVATE_KEY:-}" ]; then
@@ -151,11 +173,13 @@ jobs:
           KEY="$RUNNER_TEMP/sparkle_private_key.txt"
           printf '%s' "$SPARKLE_PRIVATE_KEY" | tr -d '\r\n' > "$KEY"
           chmod 600 "$KEY"
+          DOWNLOAD_PREFIX="${SU_DOWNLOAD_URL_PREFIX:-https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}}"
+          DOWNLOAD_URL="${DOWNLOAD_PREFIX%/}/EmeraldNote-${VERSION}.dmg"
           scripts/generate-appcast.sh \
             --dmg "dist/EmeraldNote-$VERSION.dmg" \
             --version "$VERSION" \
             --build "$BUILD" \
-            --download-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/EmeraldNote-${VERSION}.dmg" \
+            --download-url "$DOWNLOAD_URL" \
             --sparkle-dir "$RUNNER_TEMP/sparkle" \
             --private-key "$KEY" \
             --output "dist/appcast.xml" \

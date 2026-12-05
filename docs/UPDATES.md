@@ -19,6 +19,18 @@ The feed URL is stable: every release uploads an `appcast.xml` asset, and
 GitHub's `releases/latest/download/...` path always resolves to the newest
 published release.
 
+## Repository visibility (required for GitHub Releases)
+
+Sparkle downloads the appcast and the DMG **without credentials**. GitHub release
+assets in a private repository are not publicly accessible, so the default
+`github.com/.../releases/latest/download/appcast.xml` feed only works when the
+repository is public.
+
+The release workflow fails early if the repository is private and either the
+feed URL or the download prefix points at GitHub Releases. If the source must
+stay private, publish the appcast and DMG from a public host and set the
+`SU_FEED_URL` and `SU_DOWNLOAD_URL_PREFIX` repository variables described below.
+
 ## How it behaves
 
 - Sparkle checks the feed in the background once per day
@@ -76,6 +88,13 @@ If the Sparkle or Apple secrets are missing, the workflow still builds and
 uploads an artifact, but the release step fails for Sparkle (unsigned updates
 are not acceptable) and notarization is skipped with a warning. A build that was
 not notarized is never described as notarized.
+
+## Optional repository variables
+
+| Variable | Purpose |
+| --- | --- |
+| `SU_FEED_URL` | Public HTTPS appcast URL when the source repository is private or the feed is hosted outside GitHub Releases. |
+| `SU_DOWNLOAD_URL_PREFIX` | Public URL prefix where the DMG is hosted, for example `https://downloads.example.com/emeraldnote`. The workflow still uploads the DMG to GitHub Releases; mirror it to this prefix as well. |
 
 ## Key generation and rotation
 
