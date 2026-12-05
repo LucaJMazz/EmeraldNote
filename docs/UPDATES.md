@@ -17,7 +17,10 @@ bridge (`libEmeraldSparkle.dylib`) that the Rust app loads at launch.
 
 The feed URL is stable: every release uploads an `appcast.xml` asset, and
 GitHub's `releases/latest/download/...` path always resolves to the newest
-published release.
+published stable release. Tags containing a hyphen (for example
+`v1.0.0-beta.1`) are published as GitHub prereleases and are intentionally
+excluded from the stable feed; test them by downloading the release assets
+directly.
 
 ## Repository visibility (required for GitHub Releases)
 
