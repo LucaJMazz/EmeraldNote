@@ -16,7 +16,9 @@ concurrency:
 jobs:
   macos:
     name: Build macOS release
-    runs-on: macos-14
+    # macos-14 was retired; macos-15 is the current arm64 GA image and can
+    # cross-compile the x86_64 slice for a universal binary.
+    runs-on: macos-15
     env:
       SPARKLE_VERSION: "2.10.1"
       SPARKLE_SHA256: "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27"
