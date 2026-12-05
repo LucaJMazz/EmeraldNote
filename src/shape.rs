@@ -563,24 +563,6 @@ fn draw_arrow(
     }
 }
 
-/// Legacy arrow head for axes (two stroke wings).
-fn paint_arrow_head(painter: &Painter, tip: Pos2, from: Pos2, stroke: LineStroke) {
-    let along = tip - from;
-    let length = along.length();
-    if length < 1.0 {
-        return;
-    }
-
-    let direction = along / length;
-    let normal = Vec2::new(-direction.y, direction.x);
-    let head = (length * 0.22).clamp(8.0, 30.0);
-    let wing = head * 0.5;
-    let base = tip - direction * head;
-
-    painter.line_segment([tip, base + normal * wing], stroke);
-    painter.line_segment([tip, base - normal * wing], stroke);
-}
-
 /// Is `point` inside the ellipse? We convert the point into the ellipse's own
 /// coordinate system, where the outline is simply a unit circle.
 fn ellipse_hit(point: Pos2, center: Pos2, u: Vec2, v: Vec2, reach: f32) -> bool {

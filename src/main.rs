@@ -3,31 +3,8 @@
 //! This file is the "front door". It opens the window, then hands control to
 //! `app.rs`.
 
-// `mod ...;` tells Rust: "there is another file in src/ that belongs to this
-// program". Without these lines the compiler would never look at those files.
-pub mod app;
-pub mod calculator;
-pub mod canvas;
-pub mod document;
-pub mod fonts;
-pub mod icons;
-pub mod image_item;
-pub mod ink;
-pub mod paper;
-pub mod pdf;
-pub mod pen;
-pub mod select;
-pub mod serde_helpers;
-pub mod settings;
-pub mod shape;
-pub mod sidebar;
-pub mod storage;
-pub mod text;
-pub mod theme;
-pub mod transform;
-
-use app::EmeraldNote;
-use fonts::load_fonts;
+use emerald_note::app::EmeraldNote;
+use emerald_note::fonts::load_fonts;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

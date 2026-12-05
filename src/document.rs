@@ -9,7 +9,6 @@
 //! that don't use `Arc`, because serde can't serialize `Arc` directly.
 
 use std::sync::Arc;
-use uuid::Uuid;
 
 use eframe::egui::{Context, Pos2, Rect};
 

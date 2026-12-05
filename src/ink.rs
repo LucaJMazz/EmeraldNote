@@ -14,7 +14,6 @@ use eframe::egui::{
 };
 use crate::canvas::Camera;
 use crate::serde_helpers::{deserialize_color32, deserialize_pos2, serialize_color32, serialize_pos2};
-use uuid::Uuid;
 
 /// How soft the edge of the ink is, in screen points.
 const FEATHER: f32 = 0.75;

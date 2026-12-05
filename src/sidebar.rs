@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use eframe::egui::{self, Context, Frame, Id, ScrollArea, TextEdit, Ui, Vec2};
+use eframe::egui::{self, Context, Id, ScrollArea, TextEdit, Ui, Vec2};
 
 use crate::paper::{Paper, PaperKind};
 use crate::settings::{Action, Settings};
@@ -495,7 +495,7 @@ impl SidebarState {
                 egui::StrokeKind::Middle,
             );
             if ui
-                .interact(line_rect, ui.id().with("line_color_box"), egui::Sense::click())
+                .interact(line_rect, ui.scope_id().with("line_color_box"), egui::Sense::click())
                 .clicked()
             {
                 *action = Some(SidebarAction::OpenColorPicker {
@@ -518,7 +518,7 @@ impl SidebarState {
                 egui::StrokeKind::Middle,
             );
             if ui
-                .interact(bg_rect, ui.id().with("bg_color_box"), egui::Sense::click())
+                .interact(bg_rect, ui.scope_id().with("bg_color_box"), egui::Sense::click())
                 .clicked()
             {
                 *action = Some(SidebarAction::OpenColorPicker {

@@ -23,7 +23,6 @@ use crate::image_item::Image;
 use image::ImageReader;
 use crate::ink::{InkPoint, Stroke};
 use crate::paper::{self, Paper};
-use crate::pdf::open_pdf_items_from_path;
 use crate::pen;
 use crate::select::{self, Handle};
 use crate::settings::{Action, Settings, shortcut_held, shortcut_held_allow_shift, shortcut_pressed};
@@ -136,12 +135,6 @@ pub fn sample_segment(a: Pos2, b: Pos2, count: usize) -> Vec<Pos2> {
     points
 }
 
-/// Colour of the ink. A soft emerald green.
-const INK: egui::Color32 = egui::Color32::from_rgb(90, 220, 170);
-
-/// Colour of typed text.
-const TEXT_COLOR: egui::Color32 = egui::Color32::from_gray(232);
-
 /// Colour of selection boxes and the editing outline.
 const ACCENT: egui::Color32 = crate::theme::ACCENT;
 
@@ -192,7 +185,6 @@ enum ColorPickerTarget {
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode {
     Idle,
-    Draw,
     Pan,
     Zoom,
     Transform,
@@ -253,8 +245,6 @@ struct TransformDrag {
 
 /// Everything we need while a GROUP of items is being dragged.
 struct GroupTransformDrag {
-    /// IDs of all items being transformed.
-    ids: Vec<uuid::Uuid>,
     kind: TransformKind,
     /// Pointer position when the drag started, in page coordinates.
     start_pointer: Pos2,
@@ -681,7 +671,7 @@ impl EmeraldNote {
             return;
         }
 
-        egui::Area::new(egui::Id::new("emerald_toast"))
+        egui::Area::new(egui::Id::unique("emerald_toast"))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, theme::TOOLBAR_HEIGHT + 12.0))
             .interactable(false)
             .show(ctx, |ui| {
@@ -896,9 +886,9 @@ impl EmeraldNote {
             icons::swap_colors(ctx, ui.painter(), swap_rect.shrink(3.0));
 
             // Handle clicks
-            let pri_response = ui.interact(pri_rect, ui.id().with("primary_color"), egui::Sense::click());
-            let sec_response = ui.interact(sec_rect, ui.id().with("secondary_color"), egui::Sense::click());
-            let swap_response = ui.interact(swap_rect, ui.id().with("swap_colors"), egui::Sense::click());
+            let pri_response = ui.interact(pri_rect, ui.scope_id().with("primary_color"), egui::Sense::click());
+            let sec_response = ui.interact(sec_rect, ui.scope_id().with("secondary_color"), egui::Sense::click());
+            let swap_response = ui.interact(swap_rect, ui.scope_id().with("swap_colors"), egui::Sense::click());
             if pri_response.clicked() {
                 self.settings.selected_color_index = 0;
                 self.color_picker_target = ColorPickerTarget::Primary;
@@ -1129,7 +1119,7 @@ impl EmeraldNote {
         ui.painter().rect_stroke(colour_rect, 3.0,
             egui::Stroke::new(1.0, theme::FIELD_BORDER),
             egui::StrokeKind::Middle);
-        let response = ui.interact(colour_rect, ui.id().with("text_colour"), egui::Sense::click());
+        let response = ui.interact(colour_rect, ui.scope_id().with("text_colour"), egui::Sense::click());
         if response.clicked() {
             self.color_picker_target = ColorPickerTarget::Text;
             self.open_color_picker_for_selected();
@@ -2056,31 +2046,6 @@ impl EmeraldNote {
                     }
                 }
             });
-    }
-
-    /// Apply the color picker color to the selected slot (primary or secondary).
-    fn apply_color_picker_color(&mut self, color: egui::Color32) {
-        // Update picker state from the applied color
-        let (h, s, v) = Self::rgb_to_hsv(color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0);
-        self.color_picker_hue = h * 360.0;
-        self.color_picker_saturation = s;
-        self.color_picker_brightness = v;
-        self.color_picker_hex = Self::color_to_hex(color);
-        
-        self.settings.set_current_color(color);
-        self.settings.add_recent_color(color);
-        self.color_picker_open = false;
-        
-        let rgb = Self::hsv_to_rgb(
-            self.color_picker_hue / 360.0,
-            self.color_picker_saturation,
-            self.color_picker_brightness,
-        );
-        println!("PICKER: h={:.0} s={:.2} v={:.2} -> rgb=({:.0},{:.0},{:.0}) selected={}",
-            self.color_picker_hue, self.color_picker_saturation, self.color_picker_brightness,
-            (rgb.0 * 255.0) as u8, (rgb.1 * 255.0) as u8, (rgb.2 * 255.0) as u8,
-            if self.settings.selected_color_index == 0 { "primary" } else { "secondary" }
-        );
     }
 
     /// Apply the live color to the current target (for live preview while dragging).
@@ -3360,12 +3325,6 @@ impl EmeraldNote {
 
         if response.drag_stopped() {
             match self.drag_mode {
-                DragMode::Draw => {
-                    // Pen strokes already finished above.
-                    if self.tool != Tool::Pen {
-                        self.finish_stroke(ui.ctx());
-                    }
-                }
                 DragMode::Transform => {
                     self.transform = None;
                     self.group_transform = None;
@@ -3985,7 +3944,6 @@ impl EmeraldNote {
         }
 
         self.group_transform = Some(GroupTransformDrag {
-            ids,
             kind,
             start_pointer,
             start_rect: bounds,
@@ -4350,27 +4308,6 @@ impl EmeraldNote {
         Some(result)
     }
 
-    /// Set the primary (or secondary) colour from the eyedropper, and keep the
-    /// colour picker in step exactly like clicking a swatch does.
-    fn apply_eyedropper_color(&mut self, color: egui::Color32, secondary: bool) {
-        if secondary {
-            self.settings.secondary_color = color;
-        } else {
-            self.settings.primary_color = color;
-        }
-        self.settings.add_recent_color(color);
-        let (h, s, v) = Self::rgb_to_hsv(
-            color.r() as f32 / 255.0,
-            color.g() as f32 / 255.0,
-            color.b() as f32 / 255.0,
-        );
-        self.color_picker_hue = h * 360.0;
-        self.color_picker_saturation = s;
-        self.color_picker_brightness = v;
-        self.color_picker_hex = Self::color_to_hex(color);
-        self.settings_dirty = true;
-    }
-
     /// What cursor the Select tool should show at this screen position.
     fn hover_cursor(&self, ctx: &egui::Context, screen_pos: Pos2, viewport: Rect) -> CursorIcon {
         if let Some(id) = self.selected.iter().next() {
@@ -4590,45 +4527,6 @@ impl EmeraldNote {
     }
 
     // ------------------------------------------------------------------ ink
-
-    /// Add one pen sample to the stroke that is being drawn.
-    fn add_ink(&mut self, screen_pos: egui::Pos2, viewport: egui::Rect, pen: &pen::PenState) {
-        let Some(stroke) = &mut self.current else {
-            return;
-        };
-
-        let world = self.camera.screen_to_world(screen_pos, viewport);
-
-        // Skip samples that are almost on top of the previous one, so holding
-        // the pen still does not build up thousands of points.
-        if let Some(last) = stroke.points.last() {
-            if last.pos.distance(world) * self.camera.zoom < 0.7 {
-                return;
-            }
-        }
-
-        // A mouse has no pressure, so treat it as a full press. That makes the
-        // size slider exact for mouse drawing.
-        let pressure = if self.using_pen {
-            pen.pressure.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-
-        // Tilt: nothing happens below 35 degrees. Past that the line widens,
-        // like shading with the side of a pencil. A mouse has no tilt.
-        let tilt = if self.using_pen {
-            ((pen.angle_degrees() - 35.0) / 45.0).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let half_width = self.settings.brush_half_width(pressure, tilt);
-
-        stroke.points.push(InkPoint {
-            pos: world,
-            half_width,
-        });
-    }
 
     fn finish_stroke(&mut self, ctx: &egui::Context) {
         if let Some(stroke) = self.current.take() {
@@ -5696,7 +5594,7 @@ impl eframe::App for EmeraldNote {
                 }
             }
             // Group selection box (Lasso tool or multiple items selected)
-            if (self.tool == Tool::Select && self.drag_mode == DragMode::Lasso && self.lasso_points.len() >= 2) {
+            if self.tool == Tool::Select && self.drag_mode == DragMode::Lasso && self.lasso_points.len() >= 2 {
                 self.draw_lasso_preview(&painter, viewport);
             }
             if (self.tool == Tool::Select && self.selected.len() > 1) && !self.selected.is_empty() && self.editing.is_none() {

@@ -260,7 +260,6 @@ pub fn install() {
             // Update global pen state.
             {
                 let mut state = PEN.lock().unwrap();
-                let first_ever = state.event_type == 0;
                 state.pressure = pressure;
                 state.tilt_x = tilt.x as f32;
                 state.tilt_y = tilt.y as f32;
