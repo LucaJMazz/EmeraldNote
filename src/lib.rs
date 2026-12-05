@@ -23,3 +23,4 @@ pub mod storage;
 pub mod text;
 pub mod theme;
 pub mod transform;
+pub mod updater;

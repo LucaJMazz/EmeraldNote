@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Hardened-runtime entitlements for a notarized Developer ID build.
+         EmeraldNote does not need JIT or unsigned-memory exceptions: wgpu uses
+         Metal and the only dynamically loaded code is our own signed Sparkle
+         bridge. Keep this dictionary minimal. -->
+</dict>
+</plist>

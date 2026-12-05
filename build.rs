@@ -4,65 +4,96 @@ use std::path::Path;
 use usvg::{TreeParsing, TreePostProc};
 
 fn main() {
-    // Tell cargo to rerun if the icons directory changes
+    // Re-run whenever an icon source changes.
     println!("cargo:rerun-if-changed=design/icons/");
 
-    // Output to a fixed location under the manifest directory
-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let out_icons_dir = Path::new(&manifest_dir).join("target").join("emerald_icons");
-
+    // Write generated assets into Cargo's OUT_DIR. Unlike the old
+    // `target/emerald_icons` location, OUT_DIR belongs to this build and its
+    // path is available to the crate, so the PNGs can be embedded with
+    // `include_bytes!`. That makes the shipped .app self-contained: it no
+    // longer reads icons from a path on the build machine.
+    let out_dir = env::var("OUT_DIR").unwrap();
+    let out_icons_dir = Path::new(&out_dir).join("icons");
     let icons_dir = Path::new("design/icons");
     fs::create_dir_all(&out_icons_dir).unwrap();
 
-    // Convert all SVGs to PNGs using resvg
+    // (icon name, generated PNG path) for every asset we embed.
+    let mut embedded: Vec<(String, std::path::PathBuf)> = Vec::new();
+
     for entry in fs::read_dir(icons_dir).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("svg") {
-            let name = path.file_stem().unwrap().to_str().unwrap();
-            let out_path = out_icons_dir.join(format!("{}.png", name));
+        let Some(extension) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
 
-            // Use resvg to convert
-            let svg_data = fs::read(&path).unwrap();
-            let opt = usvg::Options::default();
-            let mut tree = usvg::Tree::from_data(&svg_data, &opt).unwrap();
+        match extension {
+            // Convert SVG icons to recoloured PNGs.
+            "svg" => {
+                let out_path = out_icons_dir.join(format!("{name}.png"));
 
-            let mut fontdb = usvg::fontdb::Database::new();
-            fontdb.load_system_fonts();
-            let steps = usvg::PostProcessingSteps {
-                convert_text_into_paths: true,
-            };
-            tree.postprocess(steps, &fontdb);
+                let svg_data = fs::read(&path).unwrap();
+                let opt = usvg::Options::default();
+                let mut tree = usvg::Tree::from_data(&svg_data, &opt).unwrap();
 
-            let size = tree.size.to_int_size();
-            let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
-            resvg::render(&tree, resvg::usvg::Transform::default(), &mut pixmap.as_mut());
-            
-            // Recolor all non-transparent pixels to #9C9C9C (the theme ICON color)
-            const ICON_R: u8 = 0x9C;
-            const ICON_G: u8 = 0x9C;
-            const ICON_B: u8 = 0x9C;
-            let mut data = pixmap.take();
-            for pixel in data.chunks_exact_mut(4) {
-                if pixel[3] > 0 { // non-transparent
-                    pixel[0] = ICON_R;
-                    pixel[1] = ICON_G;
-                    pixel[2] = ICON_B;
-                    // keep alpha
+                let mut fontdb = usvg::fontdb::Database::new();
+                fontdb.load_system_fonts();
+                let steps = usvg::PostProcessingSteps {
+                    convert_text_into_paths: true,
+                };
+                tree.postprocess(steps, &fontdb);
+
+                let size = tree.size.to_int_size();
+                let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
+                resvg::render(&tree, resvg::usvg::Transform::default(), &mut pixmap.as_mut());
+
+                // Recolor all non-transparent pixels to #9C9C9C (the theme ICON color).
+                const ICON_R: u8 = 0x9C;
+                const ICON_G: u8 = 0x9C;
+                const ICON_B: u8 = 0x9C;
+                let mut data = pixmap.take();
+                for pixel in data.chunks_exact_mut(4) {
+                    if pixel[3] > 0 {
+                        pixel[0] = ICON_R;
+                        pixel[1] = ICON_G;
+                        pixel[2] = ICON_B;
+                        // keep alpha
+                    }
                 }
-            }
-            let recolored = resvg::tiny_skia::Pixmap::from_vec(data, size).unwrap();
-            recolored.save_png(&out_path).unwrap();
+                let recolored = resvg::tiny_skia::Pixmap::from_vec(data, size).unwrap();
+                recolored.save_png(&out_path).unwrap();
 
-            println!("cargo:rerun-if-changed={}", path.display());
+                embedded.push((name.to_owned(), out_path));
+            }
+            // Copy plain PNG assets (e.g. the logo) unchanged.
+            "png" => {
+                let out_path = out_icons_dir.join(format!("{name}.png"));
+                fs::copy(&path, &out_path).unwrap();
+                embedded.push((name.to_owned(), out_path));
+            }
+            _ => continue,
         }
+
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 
-    // Also copy the PNG logo
-    let logo_src = icons_dir.join("emeraldNote_LQ.png");
-    let logo_dst = out_icons_dir.join("emeraldNote_LQ.png");
-    fs::copy(&logo_src, &logo_dst).unwrap();
-
-    // Tell the main crate where to find the icons
-    println!("cargo:rustc-env=EMERALD_ICONS_DIR={}", out_icons_dir.display());
+    // Generate a Rust module that embeds every PNG as bytes. `include_bytes!`
+    // is resolved relative to this generated file, and the OUT_DIR paths are
+    // absolute, so the build works from any working directory.
+    let generated = Path::new(&out_dir).join("icons_generated.rs");
+    let mut code = String::new();
+    code.push_str("/// PNG bytes for every icon, embedded at compile time.\n");
+    code.push_str("pub static ICON_BYTES: &[(&str, &[u8])] = &[\n");
+    for (name, path) in &embedded {
+        code.push_str(&format!(
+            "    ({:?}, include_bytes!({:?})),\n",
+            name,
+            path.display().to_string()
+        ));
+    }
+    code.push_str("];\n");
+    fs::write(&generated, code).unwrap();
 }

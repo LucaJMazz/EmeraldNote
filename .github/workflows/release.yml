@@ -1,0 +1,184 @@
+name: Release
+
+# Only version tags build and publish a release. Ordinary pushes never do.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    name: Build macOS release
+    runs-on: macos-14
+    env:
+      SPARKLE_VERSION: "2.10.1"
+      SPARKLE_SHA256: "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27"
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Derive version and build number
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ]; then
+            echo "::error::Tag must look like v1.2.3"
+            exit 1
+          fi
+          CORE="${VERSION%%-*}"
+          IFS=. read -r MAJOR MINOR PATCH <<< "$CORE"
+          BUILD=$((10#${MAJOR:-0} * 1000000 + 10#${MINOR:-0} * 1000 + 10#${PATCH:-0}))
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "Building EmeraldNote $VERSION (CFBundleVersion $BUILD)"
+
+      - name: Download and verify Sparkle
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSL --fail --retry 3 \
+            -o "$RUNNER_TEMP/Sparkle.tar.xz" \
+            "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
+          echo "${SPARKLE_SHA256}  $RUNNER_TEMP/Sparkle.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/sparkle"
+          tar -xf "$RUNNER_TEMP/Sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+          test -d "$RUNNER_TEMP/sparkle/Sparkle.framework"
+          test -x "$RUNNER_TEMP/sparkle/bin/sign_update"
+
+      - name: Import Developer ID certificate (optional)
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE_P12:-}" ]; then
+            echo "::notice::No APPLE_CERTIFICATE_P12 secret; the build will be ad-hoc signed and not notarized."
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/emerald-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          printf '%s' "$APPLE_CERTIFICATE_P12" | openssl base64 -d -A > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Package app and DMG
+        shell: bash
+        env:
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          IDENTITY="${SIGN_IDENTITY:--}"
+          scripts/package-macos.sh \
+            --arch universal \
+            --version "${{ steps.version.outputs.version }}" \
+            --build "${{ steps.version.outputs.build }}" \
+            --sparkle-dir "$RUNNER_TEMP/sparkle" \
+            --sign-identity "$IDENTITY" \
+            --dmg
+
+      - name: Verify bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="dist/EmeraldNote.app"
+          VERSION="${{ steps.version.outputs.version }}"
+          plutil -lint "$APP/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "com.lucajmazz.emeraldnote"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$VERSION"
+          test -f "$APP/Contents/Resources/AppIcon.icns"
+          test -f "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"
+          test -f "$APP/Contents/Frameworks/libEmeraldSparkle.dylib"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          lipo -info "$APP/Contents/MacOS/EmeraldNote"
+          test -f "dist/EmeraldNote-$VERSION.dmg"
+
+      - name: Notarize and staple (optional)
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ] || \
+             [ -z "${APPLE_APP_PASSWORD:-}" ] || [ -z "${SIGN_IDENTITY:-}" ]; then
+            echo "::warning::Notarization skipped: APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD, or SIGN_IDENTITY is not configured. This build is NOT notarized."
+            exit 0
+          fi
+          VERSION="${{ steps.version.outputs.version }}"
+          scripts/notarize.sh "dist/EmeraldNote.app" "dist/EmeraldNote-$VERSION.dmg"
+
+      - name: Generate signed appcast
+        shell: bash
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SPARKLE_PRIVATE_KEY:-}" ]; then
+            echo "::error::SPARKLE_PRIVATE_KEY secret is required to sign updates."
+            exit 1
+          fi
+          VERSION="${{ steps.version.outputs.version }}"
+          BUILD="${{ steps.version.outputs.build }}"
+          KEY="$RUNNER_TEMP/sparkle_private_key.txt"
+          printf '%s' "$SPARKLE_PRIVATE_KEY" | tr -d '\r\n' > "$KEY"
+          chmod 600 "$KEY"
+          scripts/generate-appcast.sh \
+            --dmg "dist/EmeraldNote-$VERSION.dmg" \
+            --version "$VERSION" \
+            --build "$BUILD" \
+            --download-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/EmeraldNote-${VERSION}.dmg" \
+            --sparkle-dir "$RUNNER_TEMP/sparkle" \
+            --private-key "$KEY" \
+            --output "dist/appcast.xml" \
+            --release-notes-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+          rm -f "$KEY"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EmeraldNote-${{ steps.version.outputs.version }}
+          if-no-files-found: error
+          path: |
+            dist/EmeraldNote-${{ steps.version.outputs.version }}.dmg
+            dist/appcast.xml
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: EmeraldNote ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/EmeraldNote-${{ steps.version.outputs.version }}.dmg
+            dist/appcast.xml
