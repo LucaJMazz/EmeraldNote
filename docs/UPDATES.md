@@ -87,10 +87,10 @@ committed):
 gh secret set SPARKLE_PRIVATE_KEY < /path/to/sparkle_ed25519_private_key.txt
 ```
 
-If the Sparkle or Apple secrets are missing, the workflow still builds and
-uploads an artifact, but the release step fails for Sparkle (unsigned updates
-are not acceptable) and notarization is skipped with a warning. A build that was
-not notarized is never described as notarized.
+If `SPARKLE_PRIVATE_KEY` is missing, the workflow fails before uploading or
+publishing (unsigned updates are not acceptable). If the Apple credentials are
+missing, the build is still packaged and published, but notarization is skipped
+with a warning. A build that was not notarized is never described as notarized.
 
 ## Optional repository variables
 
