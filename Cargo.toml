@@ -25,8 +25,16 @@ uuid = { version = "1.11.0", features = ["v4", "serde"] }
 # Finding the home directory (~).
 dirs = "6.0.0"
 
-# Image loading (PNG, JPEG, etc.)
-image = { version = "0.25.0", features = ["png", "jpeg", "gif", "bmp", "webp"] }
+# Image loading. Keep only the formats the editor can import or paste.
+# Turning off `default-features` drops unused codecs such as AVIF, EXR, TIFF,
+# DDS, HDR, ICO, PNM, QOI, and TGA from the binary.
+image = { version = "0.25.0", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "bmp",
+    "webp",
+] }
 
 # Clipboard access (cross-platform).
 arboard = "3.7.0"
@@ -62,15 +70,29 @@ usvg = { version = "0.38.0", default-features = false, features = ["text", "syst
 # our code a little and all the libraries fully.
 [profile.dev]
 opt-level = 1
+# Line tables only: enough for useful backtraces, without the full type/debug
+# information that makes `target/debug` several gigabytes larger.
+debug = 1
+# Incremental builds save rebuild time but leave hundreds of megabytes of
+# object files behind. Disk space is the bigger problem here.
+incremental = false
 
+# Compile dependencies with optimisations suitable for interactive drawing.
+# `opt-level = 2` keeps rendering and image work fast while producing smaller
+# build artefacts than the previous `opt-level = 3` dependency override.
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 2
+# Dependencies do not need their own debug information; our own code keeps the
+# line tables above.
+debug = false
 
-# Release builds are what get shipped in the macOS .app bundle. Thin LTO and a
-# single codegen unit keep the binary small without making builds painfully
-# slow; stripping removes debug symbols that are not useful in a release.
+# Release builds are what get shipped in the macOS .app bundle. Fat LTO and a
+# single codegen unit give the smallest binary; this makes release builds take
+# longer, but they are only built when packaging.
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+debug = false
+incremental = false
