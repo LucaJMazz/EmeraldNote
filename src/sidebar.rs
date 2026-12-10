@@ -12,6 +12,7 @@ use eframe::egui::{self, Context, Id, ScrollArea, TextEdit, Ui, Vec2};
 use crate::paper::{Paper, PaperKind};
 use crate::settings::{Action, Settings};
 use crate::storage::{list_folders, list_pages};
+use crate::updater::{self, UpdateStatus};
 
 /// Messages the sidebar can send to the main app.
 #[derive(Clone, PartialEq)]
@@ -55,6 +56,8 @@ pub enum SidebarAction {
     },
     /// Reset all shortcuts to defaults.
     ResetAllShortcuts,
+    /// Run Sparkle's own user-initiated update check.
+    CheckForUpdates,
     /// Open the colour picker for a specific target (page colour or line colour).
     OpenColorPicker { target: ColorPickerTarget },
 }
@@ -556,6 +559,41 @@ impl SidebarState {
 
         if ui.button("Reset All Shortcuts").clicked() {
             *action = Some(SidebarAction::ResetAllShortcuts);
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        if ui.button("Check for Updates").clicked() {
+            *action = Some(SidebarAction::CheckForUpdates);
+        }
+        // The result of the last check stays visible so the user does not have
+        // to guess what happened. Sparkle still shows its own window for
+        // checking, up-to-date, and update-available states.
+        match updater::status() {
+            UpdateStatus::Idle => {}
+            UpdateStatus::Checking => {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking...");
+                });
+            }
+            UpdateStatus::UpToDate { version } => {
+                ui.add_space(4.0);
+                ui.label(format!("You're up to date (version {version})"));
+            }
+            UpdateStatus::UpdateAvailable { version } => {
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "Version {version} is available. Use the update window to download it."
+                ));
+            }
+            UpdateStatus::Failed { message } => {
+                ui.add_space(4.0);
+                ui.label(message);
+            }
         }
     }
 

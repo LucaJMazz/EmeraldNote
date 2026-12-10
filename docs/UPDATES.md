@@ -40,12 +40,41 @@ stay private, publish the appcast and DMG from a public host and set the
   (`SUScheduledCheckInterval = 86400`).
 - Automatic checks are enabled, but automatic downloads/installs are disabled
   (`SUAutomaticallyUpdate = false`, `SUAllowsAutomaticUpdates = false`).
-- If no update exists, or the network is unavailable, nothing interrupts the
-  user. Failures are logged through Sparkle's delegate.
+- Automatic checks stay quiet: if no update exists, or the network is
+  unavailable, nothing interrupts the user. Failures are logged through
+  Sparkle's delegate.
+- The gear → **Settings** panel has a **Check for Updates** button. It runs
+  Sparkle's own user-initiated check, so Sparkle's standard window handles
+  checking, the up-to-date result, and the update-available/download flow. The
+  panel also shows a short status line: `Checking...`, `You're up to date
+  (version x.y.z)`, the newer version, or a one-line failure message.
 - Sparkle only offers an update when the appcast version is newer and the
   running macOS meets `sparkle:minimumSystemVersion`.
 - Both the DMG and the appcast XML are signed with Ed25519. Sparkle verifies
   the signatures with the public key embedded in `Info.plist`.
+- The default feed uses GitHub's `/releases/latest/download/...` path. It
+  returns 404 until a stable (non-prerelease) release containing an
+  `appcast.xml` asset exists. A manual check in that state shows Sparkle's
+  error dialog and the Settings failure message.
+
+## Does this work with a free ad-hoc-signed app?
+
+This project packages ad-hoc signed builds by default (`codesign --sign -`).
+That is enough for Sparkle to load and for the Settings check to work, as long
+as the build does **not** enable Hardened Runtime or Library Validation (this
+project does not). Sparkle's code-signing check exempts ad-hoc-signed apps from
+the matching Team ID requirement, and the downloaded update is still protected
+by its EdDSA signature.
+
+Ad-hoc signing is not a substitute for Developer ID signing and notarization,
+though:
+
+- Gatekeeper warns other users on first launch; they must approve the app in
+  System Settings (or right-click → Open).
+- Installing one ad-hoc build over another has not been tested here. Sparkle's
+  EdDSA check is independent of Apple signing, but Gatekeeper and quarantine
+  can still interfere.
+- A Developer ID signed and notarized build is the supported distribution path.
 
 ## Release process
 
@@ -144,10 +173,11 @@ xmllint --noout dist/appcast.xml
 ## Known limitations
 
 - Builds made without `SIGN_IDENTITY` and the Apple secrets are **ad-hoc
-  signed and not notarized**. They run locally but Gatekeeper will warn other
+  signed and not notarized**. They run locally, but Gatekeeper will warn other
   users. Only the Developer ID + notarization path produces a normal
   double-click install experience.
-- Sparkle requires a signed app for reliable updates. Ad-hoc builds are for
-  development and testing only.
+- Sparkle can load and run its check with an ad-hoc-signed build, but the
+  supported, fully tested update path uses a Developer ID signed and notarized
+  app. See [Does this work with a free ad-hoc-signed app?](#does-this-work-with-a-free-ad-hoc-signed-app).
 - The appcast points at GitHub Releases. If the repository is renamed or
   transferred, update `SU_FEED_URL` and the public key documentation together.

@@ -4888,6 +4888,9 @@ impl EmeraldNote {
                 self.settings.reset_all_shortcuts();
                 let _ = self.settings.save();
             }
+            SidebarAction::CheckForUpdates => {
+                crate::updater::check();
+            }
             SidebarAction::OpenColorPicker { target } => {
                 // Convert sidebar's ColorPickerTarget to app's ColorPickerTarget
                 let app_target = match target {
