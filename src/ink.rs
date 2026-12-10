@@ -51,6 +51,20 @@ impl Stroke {
         self.points.is_empty()
     }
 
+    /// True if every point can be drawn without producing NaN geometry.
+    ///
+    /// A broken tablet sample must never reach the document: one NaN position
+    /// poisons bounds and the whole page's hit-testing, and a NaN width makes
+    /// the triangle mesh invalid.
+    pub fn is_valid(&self) -> bool {
+        self.points.iter().all(|point| {
+            point.pos.x.is_finite()
+                && point.pos.y.is_finite()
+                && point.half_width.is_finite()
+                && point.half_width >= 0.0
+        })
+    }
+
     /// The smallest page-space rectangle that contains the whole stroke.
     /// The line width is included, so a thick stroke gets a fatter box.
     pub fn bounds(&self) -> Rect {
@@ -318,6 +332,55 @@ impl Stroke {
         }
         if let Some((last_pos, last_width)) = spline_points.last() {
             painter.circle_filled(*last_pos, *last_width, color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(x: f32, y: f32, half_width: f32) -> InkPoint {
+        InkPoint {
+            pos: Pos2::new(x, y),
+            half_width,
+        }
+    }
+
+    #[test]
+    fn empty_stroke_is_empty_but_valid() {
+        let stroke = Stroke::default();
+        assert!(stroke.is_empty());
+        assert!(stroke.is_valid());
+        assert_eq!(stroke.bounds(), Rect::NOTHING);
+        assert!(stroke.distance_to(Pos2::ZERO).is_infinite());
+    }
+
+    #[test]
+    fn one_point_stroke_has_finite_bounds_and_distance() {
+        let stroke = Stroke {
+            points: vec![point(10.0, 20.0, 3.0)],
+            ..Stroke::default()
+        };
+        let bounds = stroke.bounds();
+        assert!(bounds.min.x.is_finite() && bounds.max.x.is_finite());
+        assert!(bounds.min.y.is_finite() && bounds.max.y.is_finite());
+        assert!(stroke.distance_to(Pos2::new(10.0, 20.0)).is_finite());
+    }
+
+    #[test]
+    fn a_stroke_with_nan_or_infinite_points_is_rejected() {
+        for bad in [
+            point(f32::NAN, 0.0, 1.0),
+            point(0.0, f32::INFINITY, 1.0),
+            point(0.0, 0.0, f32::NAN),
+            point(0.0, 0.0, -1.0),
+        ] {
+            let stroke = Stroke {
+                points: vec![bad],
+                ..Stroke::default()
+            };
+            assert!(!stroke.is_valid());
         }
     }
 }

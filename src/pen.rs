@@ -10,12 +10,103 @@
 
 use std::ptr::NonNull;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use eframe::egui;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventSubtype, NSEventType, NSWindow};
 use objc2_foundation::MainThreadMarker;
+
+/// AppKit only allows `-[NSEvent subtype]` on some event types.
+///
+/// Asking a tablet event for its subtype throws an Objective-C assertion and
+/// aborts the whole app. macOS sends `NSEventTypeTabletProximity` as soon as a
+/// pen comes near the tablet, so the first move of a real pen used to crash
+/// Emerald Note before the pen even touched the screen.
+///
+/// The subtype is only needed for mouse events because a tablet can send its
+/// pen samples as mouse events with `TabletPoint` in the subtype. The two
+/// tablet event types are recognised by their type alone.
+fn subtype_is_safe(kind: NSEventType) -> bool {
+    matches!(
+        kind,
+        NSEventType::LeftMouseDown
+            | NSEventType::LeftMouseUp
+            | NSEventType::LeftMouseDragged
+            | NSEventType::RightMouseDragged
+            | NSEventType::OtherMouseDragged
+            | NSEventType::MouseMoved
+            | NSEventType::AppKitDefined
+            | NSEventType::SystemDefined
+            | NSEventType::ApplicationDefined
+            | NSEventType::Periodic
+    )
+}
+
+/// Read the event subtype only when AppKit says that is allowed.
+fn safe_subtype(kind: NSEventType, event: &NSEvent) -> NSEventSubtype {
+    if subtype_is_safe(kind) {
+        event.subtype()
+    } else {
+        NSEventSubtype(0)
+    }
+}
+
+/// Replace a non-finite number with a known-good fallback.
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// Keep pressure inside the range AppKit documents.
+///
+/// A `NaN` has no meaningful position between 0 and 1, so we keep the last
+/// good pressure instead of inventing a pen lift. Infinities are clamped.
+fn sanitize_pressure(value: f32, fallback: f32) -> f32 {
+    if value.is_nan() {
+        finite_or(fallback, 0.0).clamp(0.0, 1.0)
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+/// Keep tilt inside the documented -1..=1 range. Broken tilt only affects
+/// brush width, so zero (upright pen) is a safe replacement.
+fn sanitize_tilt(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Rotation in degrees. A broken value is not useful, so use zero.
+fn sanitize_rotation(value: f32) -> f32 {
+    finite_or(value, 0.0)
+}
+
+/// A position we can actually draw at. A broken position must be dropped:
+/// there is no safe place to put the ink.
+fn sanitize_position(x: f32, y: f32) -> Option<egui::Pos2> {
+    if x.is_finite() && y.is_finite() {
+        Some(egui::Pos2::new(x, y))
+    } else {
+        None
+    }
+}
+
+/// Do not flood stderr if a tablet sends a burst of broken samples.
+static LAST_INVALID_PEN_LOG: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn log_invalid_pen_sample(reason: &str) {
+    let now = Instant::now();
+    if let Ok(mut last) = LAST_INVALID_PEN_LOG.lock() {
+        let should_log = (*last).is_none_or(|t| now.duration_since(t).as_secs_f32() >= 1.0);
+        if should_log {
+            eprintln!("pen: ignored invalid sample: {reason}");
+            *last = Some(now);
+        }
+    }
+}
 
 /// A raw pen sample: position in screen points, pressure, tilt, timestamp.
 #[derive(Clone, Copy)]
@@ -70,9 +161,9 @@ impl PenState {
     /// AppKit reports tilt as x/y values whose length is the sine of the
     /// angle, so `asin` turns it back into an angle.
     pub fn angle_degrees(&self) -> f32 {
-        let length = (self.tilt_x * self.tilt_x + self.tilt_y * self.tilt_y)
-            .sqrt()
-            .min(1.0);
+        let tilt_x = finite_or(self.tilt_x, 0.0);
+        let tilt_y = finite_or(self.tilt_y, 0.0);
+        let length = (tilt_x * tilt_x + tilt_y * tilt_y).sqrt().min(1.0);
         length.asin().to_degrees()
     }
 
@@ -161,6 +252,22 @@ pub fn is_stroke_open() -> bool {
     STROKE_OPEN.lock().map(|s| *s).unwrap_or(false)
 }
 
+/// Decide when a pen stroke must be closed even though the "pen lifted" event
+/// never arrived (pen left the window, tablet disconnected, or Space panning
+/// interrupted the sample stream). The 0.2 second timeout prevents a stroke
+/// from staying "open" forever.
+pub fn stroke_should_end(
+    latest_pressure: Option<f32>,
+    stroke_open: bool,
+    pen_recent: bool,
+    idle: Duration,
+) -> bool {
+    latest_pressure.is_some_and(|pressure| pressure <= 0.01)
+        || !stroke_open
+        || !pen_recent
+        || idle.as_secs_f32() > 0.2
+}
+
 /// Push a sample to the stroke queue if a stroke is open.
 fn push_stroke_sample(sample: RawPenSample) {
     if let Ok(open) = STROKE_OPEN.lock() {
@@ -192,15 +299,16 @@ fn pen_pos_to_egui(pos: egui::Pos2, window: &NSWindow, _mtm: MainThreadMarker) -
 
 /// Take a snapshot of the latest pen state.
 pub fn read() -> PenState {
-    // `.lock().unwrap()` takes the lock. `unwrap()` panics if another thread
-    // panicked while holding it, which cannot happen here.
-    *PEN.lock().unwrap()
+    // A poisoned lock means another thread panicked while holding it. Drawing
+    // can continue with safe defaults; a panic here would turn a single bad
+    // event into a lost note.
+    PEN.lock().map(|state| *state).unwrap_or(PenState::empty())
 }
 
 /// Get the last known pen hover position (in egui screen coordinates).
 /// Returns None if no pen position is available.
 pub fn last_hover_pos() -> Option<egui::Pos2> {
-    let state = PEN.lock().unwrap();
+    let state = PEN.lock().map(|state| *state).unwrap_or(PenState::empty());
     if state.last_tablet.is_some() && state.pressure >= 0.0 {
         // We don't store hover position separately, but we can approximate
         // from the last tablet event. Since we don't store it directly,
@@ -240,35 +348,42 @@ pub fn install() {
         let event = unsafe { event.as_ref() };
 
         let kind = event.r#type();
-        let subtype = event.subtype();
+        // NEVER call this for TabletPoint/TabletProximity: AppKit throws an
+        // assertion and aborts the app. The type alone identifies those.
+        let subtype = safe_subtype(kind, event);
 
         // A "tablet point" is one pen sample: position + pressure + tilt.
         // macOS sends it either as its own event type (TabletPoint) or as a mouse event
         // whose subtype says "tablet" (LeftMouseDragged with TabletPoint subtype).
         // Handle BOTH cases.
-        let is_tablet_point = kind == NSEventType::TabletPoint 
+        let is_tablet_point = kind == NSEventType::TabletPoint
             || subtype == NSEventSubtype::TabletPoint;
 
         if is_tablet_point {
             let tilt = event.tilt();
-            let pressure = event.pressure();
-            let prev_pressure = {
-                let state = PEN.lock().unwrap();
-                state.pressure
-            };
+            let tilt_x = sanitize_tilt(tilt.x as f32);
+            let tilt_y = sanitize_tilt(tilt.y as f32);
+            let rotation = sanitize_rotation(event.rotation());
+            let raw_pressure = event.pressure();
 
-            // Update global pen state.
-            {
-                let mut state = PEN.lock().unwrap();
+            // Keep one lock while reading the previous pressure and writing the
+            // sanitised sample, so another event cannot slip in between.
+            let (prev_pressure, pressure) = {
+                let Ok(mut state) = PEN.lock() else {
+                    log_invalid_pen_sample("pen state lock is poisoned");
+                    return pointer;
+                };
+                let pressure = sanitize_pressure(raw_pressure, state.pressure);
+                let prev = state.pressure;
                 state.pressure = pressure;
-                state.tilt_x = tilt.x as f32;
-                state.tilt_y = tilt.y as f32;
-                state.rotation = event.rotation();
-                let now = Instant::now();
-                state.last_tablet = Some(now);
+                state.tilt_x = tilt_x;
+                state.tilt_y = tilt_y;
+                state.rotation = rotation;
+                state.last_tablet = Some(Instant::now());
                 state.event_type = kind.0 as u64;
                 state.event_subtype = subtype.0;
-            }
+                (prev, pressure)
+            };
 
             // Stroke lifecycle: open when pressure rises from 0, close when it returns to 0.
             if prev_pressure == 0.0 && pressure > 0.0 {
@@ -279,8 +394,15 @@ pub fn install() {
 
             // event.locationInWindow() gives screen coordinates in points (bottom-left origin).
             let loc = event.locationInWindow();
+            let Some(raw_pos) = sanitize_position(loc.x as f32, loc.y as f32) else {
+                log_invalid_pen_sample("position is not finite");
+                return pointer;
+            };
             // Get the window and convert to egui coordinates (top-left origin).
-            let mtm = MainThreadMarker::new().expect("pen event on main thread");
+            let Some(mtm) = MainThreadMarker::new() else {
+                log_invalid_pen_sample("tablet event was not on the main thread");
+                return pointer;
+            };
             let window = match event.window(mtm) {
                 Some(w) => w,
                 None => {
@@ -288,19 +410,19 @@ pub fn install() {
                     return pointer;
                 }
             };
-            let egui_pos = pen_pos_to_egui(
-                egui::Pos2::new(loc.x as f32, loc.y as f32),
-                &window,
-                mtm,
-            );
+            let egui_pos = pen_pos_to_egui(raw_pos, &window, mtm);
+            let Some(egui_pos) = sanitize_position(egui_pos.x, egui_pos.y) else {
+                log_invalid_pen_sample("window position is not finite");
+                return pointer;
+            };
             // macOS tilt y is bottom-up; flip to match egui's top-down Y.
-            let tilt_y_egui = -tilt.y as f32;
+            let tilt_y_egui = -tilt_y;
             let sample = RawPenSample {
                 pos: egui_pos,
                 pressure,
-                tilt_x: tilt.x as f32,
+                tilt_x,
                 tilt_y: tilt_y_egui,
-                rotation: event.rotation(),
+                rotation,
                 time: Instant::now(),
             };
 
@@ -318,9 +440,15 @@ pub fn install() {
         } else if kind == NSEventType::TabletProximity {
             // The pen entered or left the tablet's range. Not needed for
             // drawing, but it tells us a real pen is nearby.
-            let mut state = PEN.lock().unwrap();
+            //
+            // Do not call `subtype` here (see `safe_subtype`). This branch is
+            // the exact place where the old code aborted on the first pen move.
+            let Ok(mut state) = PEN.lock() else {
+                log_invalid_pen_sample("pen state lock is poisoned");
+                return pointer;
+            };
             state.event_type = kind.0 as u64;
-            state.event_subtype = subtype.0;
+            state.event_subtype = NSEventSubtype::TabletProximity.0;
             if event.isEnteringProximity() {
                 let now = Instant::now();
                 state.last_tablet = Some(now);
@@ -340,4 +468,95 @@ pub fn install() {
     // dropping them (dropping would remove the monitor).
     std::mem::forget(block);
     std::mem::forget(token);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtype_is_never_read_for_tablet_events() {
+        // This is the regression test for the 0.1.0 crash: asking a tablet
+        // proximity event for its subtype made AppKit abort the process.
+        assert!(!subtype_is_safe(NSEventType::TabletPoint));
+        assert!(!subtype_is_safe(NSEventType::TabletProximity));
+        assert!(subtype_is_safe(NSEventType::LeftMouseDragged));
+        assert!(subtype_is_safe(NSEventType::MouseMoved));
+    }
+
+    #[test]
+    fn pressure_is_always_finite_and_in_range() {
+        assert_eq!(sanitize_pressure(f32::NAN, 0.4), 0.4);
+        assert_eq!(sanitize_pressure(f32::NAN, f32::NAN), 0.0);
+        assert_eq!(sanitize_pressure(f32::INFINITY, 0.4), 1.0);
+        assert_eq!(sanitize_pressure(f32::NEG_INFINITY, 0.4), 0.0);
+        assert_eq!(sanitize_pressure(-2.0, 0.4), 0.0);
+        assert_eq!(sanitize_pressure(2.0, 0.4), 1.0);
+        assert_eq!(sanitize_pressure(0.35, 0.4), 0.35);
+    }
+
+    #[test]
+    fn tilt_and_rotation_are_always_finite() {
+        assert_eq!(sanitize_tilt(f32::NAN), 0.0);
+        assert_eq!(sanitize_tilt(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_tilt(4.0), 1.0);
+        assert_eq!(sanitize_tilt(-4.0), -1.0);
+        assert_eq!(sanitize_rotation(f32::NAN), 0.0);
+        assert_eq!(sanitize_rotation(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn broken_positions_are_dropped_instead_of_drawn() {
+        assert!(sanitize_position(10.0, 20.0).is_some());
+        assert!(sanitize_position(f32::NAN, 20.0).is_none());
+        assert!(sanitize_position(10.0, f32::INFINITY).is_none());
+    }
+
+    #[test]
+    fn pen_angle_survives_broken_tilt() {
+        let mut state = PenState::empty();
+        state.tilt_x = f32::NAN;
+        state.tilt_y = f32::INFINITY;
+        assert_eq!(state.angle_degrees(), 0.0);
+    }
+
+    #[test]
+    fn a_stroke_that_never_ends_is_closed_by_the_timeout() {
+        // No lift event, pressure still high, and no new samples: the old
+        // stroke must end after 200 ms instead of staying open forever.
+        assert!(!stroke_should_end(
+            Some(0.8),
+            true,
+            true,
+            Duration::from_millis(100)
+        ));
+        assert!(stroke_should_end(
+            Some(0.8),
+            true,
+            true,
+            Duration::from_millis(300)
+        ));
+    }
+
+    #[test]
+    fn lifted_or_abandoned_strokes_end_immediately() {
+        assert!(stroke_should_end(
+            Some(0.0),
+            true,
+            true,
+            Duration::from_millis(10)
+        ));
+        assert!(stroke_should_end(
+            Some(0.8),
+            false,
+            true,
+            Duration::from_millis(10)
+        ));
+        assert!(stroke_should_end(
+            Some(0.8),
+            true,
+            false,
+            Duration::from_millis(10)
+        ));
+    }
 }

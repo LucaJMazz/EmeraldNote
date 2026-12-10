@@ -2884,17 +2884,19 @@ impl EmeraldNote {
         if self.current.is_some() {
             // Check if the pen was lifted by examining the latest sample pressure.
             // This detects pen lift more reliably than stroke_open alone.
-            let pen_lifted = samples.last().map_or(false, |s| s.pressure <= 0.01);
-            let ended = pen_lifted
-                || !stroke_open
-                || !pen_recent
-                || now.duration_since(pen.last_tablet.unwrap_or(now)).as_secs_f32() > 0.2;
+            let idle = now.duration_since(pen.last_tablet.unwrap_or(now));
+            let ended = crate::pen::stroke_should_end(
+                samples.last().map(|sample| sample.pressure),
+                stroke_open,
+                pen_recent,
+                idle,
+            );
 
             if ended {
                 // If straight line mode, keep as a Stroke with just two points (start + end).
                 if self.straight_line_mode {
                     if let Some(stroke) = self.current.take() {
-                        if stroke.points.len() >= 2 {
+                        if stroke.points.len() >= 2 && stroke.is_valid() {
                             // Keep only the first and last point for a clean straight line.
                             let start = stroke.points[0];
                             let end = stroke.points[stroke.points.len() - 1];
@@ -2905,6 +2907,8 @@ impl EmeraldNote {
                             };
                             self.history.record(self.doc.clone());
                             self.doc.items.push(Arc::new(Item::Stroke(straight_stroke)));
+                        } else if !stroke.is_valid() {
+                            eprintln!("pen: dropped a straight line with non-finite points");
                         }
                     }
                     self.straight_line_mode = false;
@@ -4533,6 +4537,14 @@ impl EmeraldNote {
             if stroke.is_empty() {
                 return;
             }
+            if !stroke.is_valid() {
+                // A broken sample slipped through. Drop only this stroke; the
+                // note and every earlier stroke stay exactly as they were.
+                eprintln!("pen: dropped a stroke containing non-finite points");
+                self.toast = Some("A broken pen sample was ignored.".to_string());
+                self.toast_timer = Some(std::time::Instant::now());
+                return;
+            }
             // Remember the document as it was, then add the new stroke.
             self.history.record(self.doc.clone());
             self.doc.items.push(Arc::new(Item::Stroke(stroke)));
@@ -5207,6 +5219,18 @@ fn handles_usable(box_on_screen: Rect) -> bool {
 
         // Draw group box with handles
         select::paint(painter, screen_rect, true);
+    }
+}
+
+impl Drop for EmeraldNote {
+    fn drop(&mut self) {
+        // The normal 2-second auto-save can be up to two seconds behind. On a
+        // panic the app is dropped while unwinding, so this last save keeps the
+        // page that was being edited. A failure here must not replace the
+        // original panic, hence the catch.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.save_current_page();
+        }));
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "emerald-note"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 build = "build.rs"
 
@@ -96,3 +96,6 @@ codegen-units = 1
 strip = "symbols"
 debug = false
 incremental = false
+# Unwinding lets the app save the current note before it exits. Do not switch
+# this to "abort".
+panic = "unwind"

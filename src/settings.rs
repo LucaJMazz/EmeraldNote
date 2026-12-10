@@ -16,6 +16,11 @@ fn settings_path() -> PathBuf {
     crate::storage::notes_root().join(".settings.json")
 }
 
+/// Replace a broken number with a known-good fallback.
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
 /// Bumped whenever the default keybind scheme changes in a way that must not
 /// be overridden by an older saved file.
 pub const SHORTCUT_SCHEME_VERSION: u32 = 2;
@@ -696,11 +701,20 @@ impl Settings {
     /// sensitivity a light touch is nearly invisible and a hard press is the
     /// full brush size.
     pub fn brush_half_width(&self, pressure: f32, tilt: f32) -> f32 {
-        let size = self.brush_size.clamp(1.0, 200.0);
-        let sensitivity = self.brush_pressure.clamp(0.0, 1.0);
-        let pressure = pressure.clamp(0.0, 1.0);
+        // Settings can be edited by hand, and pen hardware can send a broken
+        // sample. `f32::clamp` passes NaN through, so check for finite values
+        // before clamping. The last line keeps the final width finite too.
+        let size = finite_or(self.brush_size, 1.0).clamp(1.0, 200.0);
+        let sensitivity = finite_or(self.brush_pressure, 0.0).clamp(0.0, 1.0);
+        let pressure = finite_or(pressure, 0.0).clamp(0.0, 1.0);
+        let tilt = finite_or(tilt, 0.0).clamp(-1.0, 1.0);
         let pressure_factor = 1.0 - sensitivity * (1.0 - pressure);
-        (size * 0.5 * pressure_factor * (1.0 + 0.8 * tilt)).max(0.15)
+        let width = size * 0.5 * pressure_factor * (1.0 + 0.8 * tilt);
+        if width.is_finite() {
+            width.max(0.15)
+        } else {
+            0.15
+        }
     }
 
     /// Get the current line width for shapes (based on brush size).

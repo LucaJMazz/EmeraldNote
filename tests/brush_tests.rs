@@ -51,6 +51,40 @@ fn full_sensitivity_makes_light_touches_thin() {
 }
 
 #[test]
+fn broken_pen_values_never_produce_a_broken_width() {
+    let mut settings = Settings::default();
+    settings.brush_size = 20.0;
+    settings.brush_pressure = 0.7;
+
+    for (pressure, tilt) in [
+        (f32::NAN, 0.0),
+        (f32::INFINITY, 0.0),
+        (f32::NEG_INFINITY, 0.0),
+        (0.0, f32::NAN),
+        (0.0, f32::INFINITY),
+        (f32::NAN, f32::NAN),
+        (-5.0, -5.0),
+        (5.0, 5.0),
+    ] {
+        let width = settings.brush_half_width(pressure, tilt);
+        assert!(
+            width.is_finite() && width >= 0.15,
+            "pressure={pressure:?} tilt={tilt:?} gave {width:?}"
+        );
+    }
+}
+
+#[test]
+fn broken_settings_never_produce_a_broken_width() {
+    let mut settings = Settings::default();
+    settings.brush_size = f32::NAN;
+    settings.brush_pressure = f32::NAN;
+
+    let width = settings.brush_half_width(f32::NAN, f32::NAN);
+    assert!(width.is_finite() && width >= 0.15, "got {width:?}");
+}
+
+#[test]
 fn bracket_keys_are_default_brush_size_shortcuts() {
     let smaller = Action::BrushSmaller.default_shortcut().unwrap();
     let bigger = Action::BrushBigger.default_shortcut().unwrap();

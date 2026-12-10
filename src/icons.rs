@@ -30,13 +30,16 @@ fn icon_bytes(name: &str) -> Option<&'static [u8]> {
         .map(|(_, bytes)| *bytes)
 }
 
-/// The embedded logo as RGBA pixels, for the native macOS application icon.
+/// The embedded app icon as RGBA pixels, for the native macOS application icon.
 ///
 /// `cargo run` has no `.app` bundle, so macOS cannot read the bundle icon. The
 /// same image is also passed to the window, which lets eframe set the Dock icon
 /// in both the bundled and unbundled cases.
+///
+/// This is `AppIcon.png` (the normalised 1024 px icon), not the small toolbar
+/// logo `emeraldNote_LQ.png`.
 pub fn logo_icon_data() -> Option<egui::IconData> {
-    let png_data = icon_bytes("emeraldNote_LQ")?;
+    let png_data = icon_bytes("AppIcon")?;
     let image = image::load_from_memory(png_data).ok()?.to_rgba8();
     let width = image.width();
     let height = image.height();
@@ -88,7 +91,7 @@ fn draw_icon(ctx: &Context, painter: &Painter, name: &str, rect: Rect, color: Co
 
         // For SVG icons, we tint by using a modulated color.
         // The PNG logo should not be tinted.
-        let is_png = name == "emeraldNote_LQ";
+        let is_png = name == "emeraldNote_LQ" || name == "AppIcon";
         let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         if is_png {
             painter.image(tex.id(), draw_rect, uv, Color32::WHITE);
@@ -347,12 +350,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn logo_icon_data_is_loaded_at_source_resolution() {
-        let icon = logo_icon_data().expect("embedded logo should decode");
-        assert_eq!(icon.width, 1080);
-        assert_eq!(icon.height, 1080);
-        assert_eq!(icon.rgba.len(), 1080 * 1080 * 4);
+    fn app_icon_is_the_normalised_1024px_image() {
+        let icon = logo_icon_data().expect("embedded app icon should decode");
+        assert_eq!(icon.width, 1024);
+        assert_eq!(icon.height, 1024);
+        assert_eq!(icon.rgba.len(), 1024 * 1024 * 4);
         assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+    }
+
+    #[test]
+    fn toolbar_logo_stays_at_its_original_resolution() {
+        let png_data = icon_bytes("emeraldNote_LQ").expect("embedded toolbar logo");
+        let image = image::load_from_memory(png_data)
+            .expect("toolbar logo should decode")
+            .to_rgba8();
+        assert_eq!(image.dimensions(), (1080, 1080));
     }
 }
 

@@ -127,7 +127,9 @@ sed \
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # --- Icon -----------------------------------------------------------------
-"$ROOT/scripts/make-icns.sh" "$ROOT/design/icons/emeraldNote_LQ.png" "$APP/Contents/Resources/AppIcon.icns"
+# `make-icns.sh` normalises the real app artwork to the macOS template. The
+# toolbar logo (`design/icons/emeraldNote_LQ.png`) is deliberately separate.
+"$ROOT/scripts/make-icns.sh" "$ROOT/design/emeraldNote.png" "$APP/Contents/Resources/AppIcon.icns"
 
 # --- Licences -------------------------------------------------------------
 mkdir -p "$APP/Contents/Resources/Licenses"
@@ -305,6 +307,15 @@ APPLESCRIPT
     hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null
     rm -f "$RW_DMG"
     hdiutil verify "$DMG" >/dev/null
+
+    # A .dmg otherwise gets the generic disk-image icon in Finder. Store the
+    # app icon on the file itself, before Sparkle signs the finished bytes.
+    # This is file metadata: GitHub release downloads do not carry it, so a
+    # freshly downloaded DMG still shows the system disk-image icon.
+    if ! "$ROOT/scripts/set-file-icon.sh" \
+        "$APP/Contents/Resources/AppIcon.icns" "$DMG"; then
+        echo "warning: could not set the custom icon on $DMG" >&2
+    fi
 fi
 
 echo "==> Done: $APP"

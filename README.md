@@ -38,8 +38,8 @@ This produces:
 
 - `dist/Emerald Note.app`
 - `dist/EmeraldNote-<version>.dmg` (volume name `Emerald Note`)
-- a complete `AppIcon.icns` generated from
-  `design/icons/emeraldNote_LQ.png`
+- a complete `AppIcon.icns` generated from `design/emeraldNote.png` (normalised
+  to the macOS 1024 px template by `scripts/make-app-icon.swift`)
 
 Builds are ad-hoc signed by default. For a distributable build, pass a
 Developer ID identity:

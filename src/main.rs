@@ -8,6 +8,10 @@ use emerald_note::fonts::load_fonts;
 use emerald_note::icons;
 
 fn main() -> eframe::Result {
+    // Record Rust panics with file, line and backtrace. macOS's own crash
+    // reports only show the final native abort.
+    emerald_note::install_panic_logging();
+
     // Start Sparkle before the event loop; it schedules its own checks and
     // does nothing when the app was not packaged with the bridge.
     emerald_note::updater::start();

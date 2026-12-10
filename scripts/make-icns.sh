@@ -12,17 +12,23 @@ if [ ! -f "$SRC" ]; then
     exit 1
 fi
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+
+# Normalise to the macOS template once: 1024 canvas, 824 artwork, soft shadow.
+MASTER="$WORK/AppIcon-1024.png"
+swift "$ROOT/scripts/make-app-icon.swift" "$SRC" "$MASTER" >/dev/null
 
 ICONSET="$WORK/AppIcon.iconset"
 mkdir -p "$ICONSET"
 
 # iconutil expects these exact names. Each image is rendered directly from the
-# source at the requested size so Retina variants are crisp.
+# 1024 master at the requested size so Retina variants are crisp.
 emit() {
     local size="$1" name="$2"
-    sips -s format png -z "$size" "$size" "$SRC" --out "$ICONSET/$name" >/dev/null
+    sips -s format png -z "$size" "$size" "$MASTER" --out "$ICONSET/$name" >/dev/null
 }
 
 emit 16   icon_16x16.png
