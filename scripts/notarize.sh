@@ -3,11 +3,20 @@
 #
 # Usage:
 #   APPLE_ID=... APPLE_TEAM_ID=... APPLE_APP_PASSWORD=... \
+#     SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 #     scripts/notarize.sh "dist/Emerald Note.app" dist/EmeraldNote-1.0.0.dmg
 #
+#   # App-only (no DMG):
+#   APPLE_ID=... APPLE_TEAM_ID=... APPLE_APP_PASSWORD=... \
+#     scripts/notarize.sh "dist/Emerald Note.app"
+#
 # APPLE_APP_PASSWORD must be an app-specific password (not the account
-# password). This script only runs when those credentials are available; an
-# unsigned/ad-hoc build must never be described as notarized.
+# password). When a DMG is supplied, the DMG is signed and notarized in place,
+# so the custom background, icon positions, and Applications shortcut are
+# preserved. Without a DMG, the app is zipped, notarized, and stapled.
+#
+# This script only runs when those credentials are available; an unsigned or
+# ad-hoc build must never be described as notarized.
 set -euo pipefail
 
 APP="${1:?usage: notarize.sh <Emerald Note.app> [dmg]}"
@@ -25,29 +34,14 @@ trap 'rm -rf "$WORK"' EXIT
 echo "==> Verifying Developer ID signature"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
-echo "==> Notarizing app"
-APP_ZIP="$WORK/EmeraldNote.zip"
-ditto -c -k --keepParent "$APP" "$APP_ZIP"
-xcrun notarytool submit "$APP_ZIP" \
-    --apple-id "$APPLE_ID" \
-    --team-id "$APPLE_TEAM_ID" \
-    --password "$APPLE_APP_PASSWORD" \
-    --wait
-
-echo "==> Stapling app"
-xcrun stapler staple "$APP"
-xcrun stapler validate "$APP"
-
 if [ -n "$DMG" ]; then
-    # Rebuild the DMG after stapling the app so the distributed copy contains
-    # the stapled bundle, then notarize and staple the DMG itself.
-    echo "==> Rebuilding DMG from stapled app"
-    rm -f "$DMG"
-    hdiutil create \
-        -volname "Emerald Note" \
-        -srcfolder "$APP" \
-        -ov -format UDZO \
-        "$DMG" >/dev/null
+    [ -f "$DMG" ] || { echo "error: DMG not found: $DMG" >&2; exit 1; }
+
+    if [ -n "${SIGN_IDENTITY:-}" ] && [ "$SIGN_IDENTITY" != "-" ]; then
+        echo "==> Signing DMG"
+        codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+        codesign --verify --verbose=2 "$DMG"
+    fi
 
     echo "==> Notarizing DMG"
     xcrun notarytool submit "$DMG" \
@@ -55,9 +49,23 @@ if [ -n "$DMG" ]; then
         --team-id "$APPLE_TEAM_ID" \
         --password "$APPLE_APP_PASSWORD" \
         --wait
+
     echo "==> Stapling DMG"
     xcrun stapler staple "$DMG"
     xcrun stapler validate "$DMG"
+else
+    echo "==> Notarizing app"
+    APP_ZIP="$WORK/EmeraldNote.zip"
+    ditto -c -k --keepParent "$APP" "$APP_ZIP"
+    xcrun notarytool submit "$APP_ZIP" \
+        --apple-id "$APPLE_ID" \
+        --team-id "$APPLE_TEAM_ID" \
+        --password "$APPLE_APP_PASSWORD" \
+        --wait
+
+    echo "==> Stapling app"
+    xcrun stapler staple "$APP"
+    xcrun stapler validate "$APP"
 fi
 
 echo "==> Gatekeeper assessment"

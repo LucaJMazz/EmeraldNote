@@ -97,6 +97,10 @@ The `Release` GitHub Actions workflow runs only for tags matching `v*`. It:
 5. Generates and signs `appcast.xml`.
 6. Publishes a GitHub release containing the DMG and `appcast.xml`.
 
+For a release done by hand (local build, notarization, signing, checksums, and
+`gh` upload), follow [`RELEASING.md`](../RELEASING.md) instead. Use one path per
+version, not both.
+
 ## Required GitHub secrets
 
 | Secret | Required | Purpose |

@@ -70,4 +70,6 @@ configured) notarizes it, generates a signed `appcast.xml`, and publishes the
 DMG plus the appcast to the GitHub release.
 
 See [`docs/UPDATES.md`](docs/UPDATES.md) for the feed URL, public key, required
-GitHub secrets, key rotation, and manual verification commands.
+GitHub secrets, key rotation, and manual verification commands. See
+[`RELEASING.md`](RELEASING.md) for the full step-by-step release checklist,
+including the manual build, signing, checksum, and `gh` upload path.
