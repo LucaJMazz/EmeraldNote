@@ -6,7 +6,7 @@
     <string>en</string>
 
     <key>CFBundleDisplayName</key>
-    <string>EmeraldNote</string>
+    <string>Emerald Note</string>
 
     <key>CFBundleExecutable</key>
     <string>EmeraldNote</string>
@@ -21,7 +21,7 @@
     <string>6.0</string>
 
     <key>CFBundleName</key>
-    <string>EmeraldNote</string>
+    <string>Emerald Note</string>
 
     <key>CFBundlePackageType</key>
     <string>APPL</string>

@@ -1,7 +1,7 @@
 // Sparkle bridge for EmeraldNote.
 //
 // This file is compiled by `scripts/package-macos.sh` into
-// `EmeraldNote.app/Contents/Frameworks/libEmeraldSparkle.dylib`, linked against
+// `Emerald Note.app/Contents/Frameworks/libEmeraldSparkle.dylib`, linked against
 // the official Sparkle.framework. The Rust side loads that dylib at launch and
 // calls `emerald_sparkle_start`.
 //

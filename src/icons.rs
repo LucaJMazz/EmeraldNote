@@ -30,6 +30,23 @@ fn icon_bytes(name: &str) -> Option<&'static [u8]> {
         .map(|(_, bytes)| *bytes)
 }
 
+/// The embedded logo as RGBA pixels, for the native macOS application icon.
+///
+/// `cargo run` has no `.app` bundle, so macOS cannot read the bundle icon. The
+/// same image is also passed to the window, which lets eframe set the Dock icon
+/// in both the bundled and unbundled cases.
+pub fn logo_icon_data() -> Option<egui::IconData> {
+    let png_data = icon_bytes("emeraldNote_LQ")?;
+    let image = image::load_from_memory(png_data).ok()?.to_rgba8();
+    let width = image.width();
+    let height = image.height();
+    Some(egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
+}
+
 /// Load an icon by name (without extension) and return a texture handle.
 /// The texture is cached per egui Context.
 fn get_texture(ctx: &Context, name: &str) -> Option<TextureHandle> {
@@ -323,6 +340,20 @@ pub fn ellipse(painter: &Painter, rect: Rect) {
         points.push(center + Vec2::new(cos * rx, sin * ry));
     }
     painter.add(egui::Shape::closed_line(points, stroke));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logo_icon_data_is_loaded_at_source_resolution() {
+        let icon = logo_icon_data().expect("embedded logo should decode");
+        assert_eq!(icon.width, 1080);
+        assert_eq!(icon.height, 1080);
+        assert_eq!(icon.rgba.len(), 1080 * 1080 * 4);
+        assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+    }
 }
 
 /// Axes (X/Y crosshair with open arrow tips)

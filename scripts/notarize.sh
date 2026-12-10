@@ -3,14 +3,14 @@
 #
 # Usage:
 #   APPLE_ID=... APPLE_TEAM_ID=... APPLE_APP_PASSWORD=... \
-#     scripts/notarize.sh dist/EmeraldNote.app dist/EmeraldNote-1.0.0.dmg
+#     scripts/notarize.sh "dist/Emerald Note.app" dist/EmeraldNote-1.0.0.dmg
 #
 # APPLE_APP_PASSWORD must be an app-specific password (not the account
 # password). This script only runs when those credentials are available; an
 # unsigned/ad-hoc build must never be described as notarized.
 set -euo pipefail
 
-APP="${1:?usage: notarize.sh <EmeraldNote.app> [dmg]}"
+APP="${1:?usage: notarize.sh <Emerald Note.app> [dmg]}"
 DMG="${2:-}"
 
 : "${APPLE_ID:?APPLE_ID is required}"
@@ -44,7 +44,7 @@ if [ -n "$DMG" ]; then
     echo "==> Rebuilding DMG from stapled app"
     rm -f "$DMG"
     hdiutil create \
-        -volname "EmeraldNote" \
+        -volname "Emerald Note" \
         -srcfolder "$APP" \
         -ov -format UDZO \
         "$DMG" >/dev/null

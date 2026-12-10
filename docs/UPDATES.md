@@ -61,7 +61,7 @@ stay private, publish the appcast and DMG from a public host and set the
 The `Release` GitHub Actions workflow runs only for tags matching `v*`. It:
 
 1. Builds a universal (Apple Silicon + Intel) release binary.
-2. Packages `EmeraldNote.app` with the icon, embedded fonts/icons, Sparkle
+2. Packages `Emerald Note.app` with the icon, embedded fonts/icons, Sparkle
    framework, and bridge.
 3. Signs the app (Developer ID when configured, otherwise ad-hoc).
 4. Notarizes and staples when Apple credentials are configured.
@@ -128,9 +128,9 @@ must ship an update signed with the old key before they can trust the new one.
 
 ```sh
 # Signature and Gatekeeper status of the bundle.
-codesign --verify --deep --strict --verbose=2 dist/EmeraldNote.app
-codesign -dv --verbose=4 dist/EmeraldNote.app
-spctl --assess --type execute --verbose=2 dist/EmeraldNote.app
+codesign --verify --deep --strict --verbose=2 "dist/Emerald Note.app"
+codesign -dv --verbose=4 "dist/Emerald Note.app"
+spctl --assess --type execute --verbose=2 "dist/Emerald Note.app"
 
 # Appcast is well-formed and carries an Ed25519 signature.
 xmllint --noout dist/appcast.xml

@@ -103,7 +103,7 @@ for TARGET in "${TARGETS[@]}"; do
     BINARIES+=("target/$TARGET/release/emerald-note")
 done
 
-APP="$OUT_DIR/EmeraldNote.app"
+APP="$OUT_DIR/Emerald Note.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 
@@ -127,7 +127,7 @@ sed \
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # --- Icon -----------------------------------------------------------------
-"$ROOT/scripts/make-icns.sh" "$ROOT/design/emeraldNote.png" "$APP/Contents/Resources/AppIcon.icns"
+"$ROOT/scripts/make-icns.sh" "$ROOT/design/icons/emeraldNote_LQ.png" "$APP/Contents/Resources/AppIcon.icns"
 
 # --- Licences -------------------------------------------------------------
 mkdir -p "$APP/Contents/Resources/Licenses"
@@ -223,13 +223,88 @@ codesign --verify --deep --strict --verbose=2 "$APP"
 # --- DMG ------------------------------------------------------------------
 if [ "$MAKE_DMG" -eq 1 ]; then
     DMG="$OUT_DIR/EmeraldNote-$VERSION.dmg"
-    rm -f "$DMG"
-    echo "==> Creating $DMG"
+    RW_DMG="$OUT_DIR/.EmeraldNote-rw.dmg"
+    STAGE="$OUT_DIR/.dmg-stage"
+    MOUNT_DIR="/Volumes/Emerald Note"
+    BACKGROUND="$ROOT/packaging/dmg-background.png"
+
+    if [ ! -f "$BACKGROUND" ]; then
+        if command -v swift >/dev/null 2>&1; then
+            swift "$ROOT/scripts/make-dmg-background.swift" "$BACKGROUND"
+        else
+            echo "error: missing DMG background: $BACKGROUND" >&2
+            echo "Install Xcode Command Line Tools to regenerate it with swift." >&2
+            exit 1
+        fi
+    fi
+
+    rm -f "$DMG" "$RW_DMG"
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE"
+
+    # Build the visible contents first. `hdiutil` needs a source folder when
+    # creating a writable image, and this also keeps the app and link together.
+    ditto "$APP" "$STAGE/Emerald Note.app"
+    ln -sfn /Applications "$STAGE/Applications"
+
+    # If an older copy is mounted, detach it so the volume gets its exact name.
+    hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || true
+
+    echo "==> Creating writable DMG"
     hdiutil create \
-        -volname "EmeraldNote $VERSION" \
-        -srcfolder "$APP" \
-        -ov -format UDZO \
-        "$DMG" >/dev/null
+        -srcfolder "$STAGE" \
+        -fs HFS+ \
+        -volname "Emerald Note" \
+        -format UDRW \
+        -ov "$RW_DMG" >/dev/null
+
+    hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG" >/dev/null
+
+    # Finder layout: app on the left, Applications on the right, arrow between.
+    mkdir -p "$MOUNT_DIR/.background"
+    cp "$BACKGROUND" "$MOUNT_DIR/.background/background.png"
+
+    echo "==> Laying out Finder window"
+    if ! osascript <<'APPLESCRIPT'
+tell application "Finder"
+    tell disk "Emerald Note"
+        open
+        set current view of container window to icon view
+        set toolbar visible of container window to false
+        set statusbar visible of container window to false
+        set the bounds of container window to {200, 120, 860, 520}
+        set viewOptions to the icon view options of container window
+        set arrangement of viewOptions to not arranged
+        set icon size of viewOptions to 128
+        set text size of viewOptions to 13
+        set background picture of viewOptions to file ".background:background.png"
+        set position of item "Emerald Note.app" of container window to {165, 205}
+        set position of item "Applications" of container window to {495, 205}
+        close
+        open
+        update without registering applications
+        delay 1
+        close
+    end tell
+end tell
+APPLESCRIPT
+    then
+        echo "warning: Finder could not set the DMG layout; the app and Applications link are still present" >&2
+    fi
+
+    # Set the volume icon after Finder has finished with the window. Finder can
+    # rewrite the volume metadata while laying out the window.
+    cp "$APP/Contents/Resources/AppIcon.icns" "$MOUNT_DIR/.VolumeIcon.icns"
+    SetFile -a C "$MOUNT_DIR"
+
+    sync
+    hdiutil detach "$MOUNT_DIR" >/dev/null || hdiutil detach "$MOUNT_DIR" -force >/dev/null
+    rm -rf "$STAGE"
+
+    echo "==> Compressing $DMG"
+    hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null
+    rm -f "$RW_DMG"
+    hdiutil verify "$DMG" >/dev/null
 fi
 
 echo "==> Done: $APP"

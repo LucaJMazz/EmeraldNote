@@ -130,7 +130,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APP="dist/EmeraldNote.app"
+          APP="dist/Emerald Note.app"
           VERSION="${{ steps.version.outputs.version }}"
           plutil -lint "$APP/Contents/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "com.lucajmazz.emeraldnote"
@@ -157,7 +157,7 @@ jobs:
             exit 0
           fi
           VERSION="${{ steps.version.outputs.version }}"
-          scripts/notarize.sh "dist/EmeraldNote.app" "dist/EmeraldNote-$VERSION.dmg"
+          scripts/notarize.sh "dist/Emerald Note.app" "dist/EmeraldNote-$VERSION.dmg"
 
       - name: Generate signed appcast
         shell: bash

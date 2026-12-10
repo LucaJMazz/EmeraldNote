@@ -4,7 +4,7 @@ A macOS note-taking app with an endless page, built with Rust and
 [egui/eframe](https://github.com/emilk/egui).
 
 Notes and assets are stored in `~/Notes`. The app bundle is named
-`EmeraldNote.app` and uses the bundle identifier `com.lucajmazz.emeraldnote`.
+`Emerald Note.app` and uses the bundle identifier `com.lucajmazz.emeraldnote`.
 
 ## Requirements
 
@@ -36,9 +36,10 @@ scripts/package-macos.sh \
 
 This produces:
 
-- `dist/EmeraldNote.app`
-- `dist/EmeraldNote-<version>.dmg`
-- a complete `AppIcon.icns` generated from `design/emeraldNote.png`
+- `dist/Emerald Note.app`
+- `dist/EmeraldNote-<version>.dmg` (volume name `Emerald Note`)
+- a complete `AppIcon.icns` generated from
+  `design/icons/emeraldNote_LQ.png`
 
 Builds are ad-hoc signed by default. For a distributable build, pass a
 Developer ID identity:
